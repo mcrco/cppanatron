@@ -289,6 +289,8 @@ struct Node {
     std::uint8_t winner{};
     bool expanded{};
     bool pending{};
+    /** A chance node of a dice roll (SearchStats::roll_depth counts them). */
+    bool roll{};
     /**
      * Its visits count simulations that its parent's visits do not: another
      * edge led here as well (a transposition), or its parent's statistics
@@ -467,6 +469,12 @@ struct Search {
     std::uint64_t evaluations{};
     std::uint64_t depth_sum{};
     std::uint32_t max_depth{};
+    std::array<std::uint64_t, kRollDepthBuckets> roll_depth{};
+    std::array<std::uint64_t, kPlyDepthBuckets> ply_depth{};
+    std::array<std::uint64_t, kPlyDepthBuckets> choice_depth{};
+    std::uint64_t roll_depth_sum{};
+    std::uint64_t ply_depth_sum{};
+    std::uint64_t choice_depth_sum{};
 };
 
 /** ``(actions kept, simulations)`` per Sequential Halving phase, as mctx. */
@@ -744,6 +752,7 @@ struct SearchPool::Impl {
             chance.depth = static_cast<std::uint16_t>(tree.nodes[node].depth + 1);
             chance.to_play = tree.nodes[node].to_play;
             chance.action = index;
+            chance.roll = action.type == ActionType::roll;
             chance.first_edge = static_cast<std::uint32_t>(tree.edges.size());
             chance.num_edges = static_cast<std::uint32_t>(outcomes.size());
             chance.expanded = true;
@@ -998,10 +1007,30 @@ struct SearchPool::Impl {
         }
     }
 
-    static void record_depth(Search& search, const Node& node) {
+    /** Count one simulation that went through `path` (root first, its leaf last). */
+    static void record_depth(Search& search, const Tree& tree, std::span<const std::uint32_t> path) {
+        const Node& node = tree.nodes[path.back()];
         ++search.simulations;
         search.depth_sum += node.depth;
         search.max_depth = std::max<std::uint32_t>(search.max_depth, node.depth);
+        std::uint32_t rolls = 0;
+        std::uint32_t plies = 0;
+        std::uint32_t choices = 0;
+        for (std::size_t i = 0; i + 1 < path.size(); ++i) {
+            const Node& passed = tree.nodes[path[i]];
+            if (passed.kind == NodeKind::chance) {
+                rolls += passed.roll;
+            } else {
+                ++plies;
+                choices += passed.num_edges > 1;
+            }
+        }
+        ++search.roll_depth[std::min<std::size_t>(rolls, kRollDepthBuckets - 1)];
+        ++search.ply_depth[depth_bucket(plies)];
+        ++search.choice_depth[depth_bucket(choices)];
+        search.roll_depth_sum += rolls;
+        search.ply_depth_sum += plies;
+        search.choice_depth_sum += choices;
     }
 
     // ----------------------------------------------------------------- Gumbel
@@ -1288,7 +1317,7 @@ struct SearchPool::Impl {
             }
             backup(tree, path, values, true);
             ++search.completed;
-            record_depth(search, node);
+            record_depth(search, tree, path);
         }
         finish_if_done(search);
     }
@@ -1341,7 +1370,7 @@ struct SearchPool::Impl {
         } else {
             backup(tree, leaf.path, absolute, false);
             ++search.completed;
-            record_depth(search, tree.nodes[leaf.node]);
+            record_depth(search, tree, leaf.path);
         }
         finish_if_done(search);
     }
@@ -1694,6 +1723,12 @@ struct SearchPool::Impl {
         search.evaluations = 0;
         search.depth_sum = 0;
         search.max_depth = 0;
+        search.roll_depth = {};
+        search.ply_depth = {};
+        search.choice_depth = {};
+        search.roll_depth_sum = 0;
+        search.ply_depth_sum = 0;
+        search.choice_depth_sum = 0;
         prepare_root(search, std::nullopt);
         if (options != nullptr) {
             // A root that already has its visits runs no simulation.
@@ -1868,6 +1903,12 @@ struct SearchPool::Impl {
         result.worlds = static_cast<std::uint32_t>(search.worlds.size());
         result.lane = static_cast<std::uint32_t>(search.lane);
         result.max_depth = search.max_depth;
+        result.roll_depth = search.roll_depth;
+        result.ply_depth = search.ply_depth;
+        result.choice_depth = search.choice_depth;
+        result.roll_depth_sum = search.roll_depth_sum;
+        result.ply_depth_sum = search.ply_depth_sum;
+        result.choice_depth_sum = search.choice_depth_sum;
         result.mean_depth = search.simulations == 0
             ? 0.0
             : static_cast<double>(search.depth_sum) / static_cast<double>(search.simulations);

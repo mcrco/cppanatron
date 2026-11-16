@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -98,6 +99,20 @@ struct SearchOptions {
     std::optional<double> dirichlet_alpha;
 };
 
+inline constexpr std::size_t kRollDepthBuckets = 6;
+/** Lower edges of the ply buckets; the last is open. */
+inline constexpr std::array<std::uint32_t, 11> kPlyDepthEdges{0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32};
+inline constexpr std::size_t kPlyDepthBuckets = kPlyDepthEdges.size();
+
+/** The ply bucket of a count: the last edge of kPlyDepthEdges not above it. */
+constexpr std::size_t depth_bucket(std::uint32_t count) {
+    std::size_t bucket = 0;
+    while (bucket + 1 < kPlyDepthEdges.size() && kPlyDepthEdges[bucket + 1] <= count) {
+        ++bucket;
+    }
+    return bucket;
+}
+
 struct SearchStats {
     std::uint64_t simulations{};
     std::uint64_t evaluations{};
@@ -113,6 +128,21 @@ struct SearchStats {
     std::uint32_t worlds{};
     std::uint32_t max_depth{};
     double mean_depth{};
+    /**
+     * Simulations by what lay between the root and the leaf, the leaf itself
+     * excluded. roll_depth: by dice-roll chance nodes passed (0 to
+     * kRollDepthBuckets - 2, then that many or more). ply_depth: by decision
+     * nodes passed (decisions made on the way, forced ones included), in the
+     * buckets of depth_bucket(). choice_depth: the same, counting only
+     * decisions with two or more actions. The sums are over all simulations,
+     * unbucketed. Counters only: nothing in the search reads them.
+     */
+    std::array<std::uint64_t, kRollDepthBuckets> roll_depth{};
+    std::array<std::uint64_t, kPlyDepthBuckets> ply_depth{};
+    std::array<std::uint64_t, kPlyDepthBuckets> choice_depth{};
+    std::uint64_t roll_depth_sum{};
+    std::uint64_t ply_depth_sum{};
+    std::uint64_t choice_depth_sum{};
     /** Tree storage without the games' own heap memory. */
     std::uint64_t tree_bytes{};
     /** The worker thread this search runs on. */

@@ -180,6 +180,35 @@ void bind_search_pool(nb::module_& module) {
         .def_ro("worlds", &SearchStats::worlds)
         .def_ro("max_depth", &SearchStats::max_depth)
         .def_ro("mean_depth", &SearchStats::mean_depth)
+        .def_prop_ro(
+            "roll_depth",
+            [](const SearchStats& stats) {
+                return std::vector<std::uint64_t>(stats.roll_depth.begin(), stats.roll_depth.end());
+            },
+            "Simulations by dice-roll chance nodes between the root and the leaf: 0, 1, ... and,\n"
+            "last, that many or more.")
+        .def_prop_ro(
+            "ply_depth",
+            [](const SearchStats& stats) {
+                return std::vector<std::uint64_t>(stats.ply_depth.begin(), stats.ply_depth.end());
+            },
+            "Simulations by decisions made between the root and the leaf (forced ones included),\n"
+            "in the buckets of ``ply_depth_edges``.")
+        .def_prop_ro(
+            "choice_depth",
+            [](const SearchStats& stats) {
+                return std::vector<std::uint64_t>(stats.choice_depth.begin(), stats.choice_depth.end());
+            },
+            "As ``ply_depth``, counting only decisions with two or more actions.")
+        .def_prop_ro_static(
+            "ply_depth_edges",
+            [](nb::handle) {
+                return std::vector<std::uint32_t>(kPlyDepthEdges.begin(), kPlyDepthEdges.end());
+            },
+            "Lower edges of the ``ply_depth`` and ``choice_depth`` buckets; the last is open.")
+        .def_ro("roll_depth_sum", &SearchStats::roll_depth_sum)
+        .def_ro("ply_depth_sum", &SearchStats::ply_depth_sum)
+        .def_ro("choice_depth_sum", &SearchStats::choice_depth_sum)
         .def_ro("tree_bytes", &SearchStats::tree_bytes, "Tree storage excluding the games' heap.")
         .def_ro("lane", &SearchStats::lane, "The worker thread the search runs on.");
 

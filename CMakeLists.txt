@@ -70,6 +70,10 @@ if(CPPANATRON_BUILD_TESTS)
     target_link_libraries(cppanatron_random_tests PRIVATE cppanatron::cppanatron)
     add_test(NAME cppanatron_random_tests COMMAND cppanatron_random_tests)
 
+    add_executable(cppanatron_slots_tests tests/test_slots.cpp)
+    target_link_libraries(cppanatron_slots_tests PRIVATE cppanatron::cppanatron)
+    add_test(NAME cppanatron_slots_tests COMMAND cppanatron_slots_tests)
+
     add_executable(cppanatron_action_dump tools/dump_action_space.cpp)
     target_link_libraries(cppanatron_action_dump PRIVATE cppanatron::cppanatron)
 
@@ -78,6 +82,9 @@ if(CPPANATRON_BUILD_TESTS)
 
     add_executable(cppanatron_search_bench tools/bench_search_pool.cpp)
     target_link_libraries(cppanatron_search_bench PRIVATE cppanatron::cppanatron)
+
+    add_executable(cppanatron_copy_bench tools/bench_game_copy.cpp)
+    target_link_libraries(cppanatron_copy_bench PRIVATE cppanatron::cppanatron)
 endif()
 
 if(CPPANATRON_BUILD_PYTHON)

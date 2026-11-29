@@ -246,7 +246,9 @@ void Game::apply_setup(const GameSetup& setup) {
     }
 
     // Played from the start, everyone builds a first road in seating order.
-    board_.restore(buildings, roads, setup.robber.value_or(board_.robber_coordinate()), colors_);
+    board_.restore(
+        buildings, roads, setup.robber.value_or(board_.robber_coordinate()),
+        std::vector<Color>(colors_.begin(), colors_.end()));
     for (std::size_t seat = 0; seat < num_players; ++seat) {
         const PlayerSetup& player = setup.players[seat];
         if (player.road_components.has_value()) {

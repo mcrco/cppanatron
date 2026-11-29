@@ -73,7 +73,6 @@ Game::Game(
       friendly_robber_(rules.friendly_robber),
       victory_points_to_win_(rules.victory_points_to_win),
       resource_bank_(rules.resource_bank),
-      acceptees_(colors_.size()),
       discard_counts_(colors_.size()) {
     validate_rules(rules_);
     board_.count_openhex_roads(rules_.openhex_roads);

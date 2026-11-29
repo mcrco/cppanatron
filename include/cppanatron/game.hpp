@@ -10,6 +10,7 @@
 #include "cppanatron/action.hpp"
 #include "cppanatron/board.hpp"
 #include "cppanatron/dice.hpp"
+#include "cppanatron/inline_vector.hpp"
 #include "cppanatron/rules.hpp"
 #include "cppanatron/setup.hpp"
 
@@ -30,9 +31,10 @@ struct PlayerState {
     std::array<int, 5> development_cards{};
     std::array<int, 5> played_development_cards{};
     std::array<bool, 4> development_card_owned_at_start{};
-    std::vector<int> settlements;
-    std::vector<int> cities;
-    std::vector<Edge> roads;
+    // Inline for the base game's pieces (5 settlements, 4 cities, 15 roads).
+    InlineVector<int, 8> settlements;
+    InlineVector<int, 8> cities;
+    InlineVector<Edge, 16> roads;
     int last_knight_completed_turn{-1};
     int last_development_card_bought_completed_turn{-1};
 
@@ -51,6 +53,12 @@ struct HiddenHand {
     std::array<int, 5> development_cards{};
     std::array<bool, 4> development_card_owned_at_start{};
 };
+
+/** One entry a seat, in seating order. */
+template <typename T>
+using SeatList = InlineVector<T, kColors.size()>;
+/** Inline up to the 5-6 player extension's 34 cards. */
+using DevelopmentDeck = InlineVector<DevelopmentCard, 40>;
 
 class Game {
 public:
@@ -85,10 +93,8 @@ public:
         const GameRules& rules = {});
 
     [[nodiscard]] const Board& board() const noexcept { return board_; }
-    [[nodiscard]] const std::vector<Color>& colors() const noexcept { return colors_; }
-    [[nodiscard]] const std::vector<PlayerState>& players() const noexcept {
-        return players_;
-    }
+    [[nodiscard]] const SeatList<Color>& colors() const noexcept { return colors_; }
+    [[nodiscard]] const SeatList<PlayerState>& players() const noexcept { return players_; }
     [[nodiscard]] const PlayerState& player(Color color) const;
     [[nodiscard]] PlayerState& player(Color color);
     [[nodiscard]] Color current_color() const noexcept {
@@ -119,7 +125,7 @@ public:
     [[nodiscard]] std::size_t development_cards_remaining() const noexcept {
         return development_deck_.size();
     }
-    [[nodiscard]] const std::vector<DevelopmentCard>& development_deck() const noexcept {
+    [[nodiscard]] const DevelopmentDeck& development_deck() const noexcept {
         return development_deck_;
     }
     [[nodiscard]] const std::vector<Action>& playable_actions() const noexcept {
@@ -328,8 +334,11 @@ private:
     void reset_trading_state();
     void pay(Color color, const std::array<int, 5>& cost);
 
-    std::vector<Color> colors_;
-    std::vector<PlayerState> players_;
+    // A search copies the game for every node of its tree, so the lists of
+    // its state are InlineVectors: all but the legal actions copy without
+    // allocating in a game of the usual sizes.
+    SeatList<Color> colors_;
+    SeatList<PlayerState> players_;
     Board board_;
     std::mt19937_64 random_;
     GameRules rules_;
@@ -339,7 +348,7 @@ private:
     bool friendly_robber_{};
     int victory_points_to_win_{};
     std::array<int, 5> resource_bank_{19, 19, 19, 19, 19};
-    std::vector<DevelopmentCard> development_deck_;
+    DevelopmentDeck development_deck_;
     int current_player_index_{};
     int current_turn_index_{};
     int num_turns_{};
@@ -353,8 +362,9 @@ private:
     int free_roads_available_{};
     bool is_resolving_trade_{};
     DomesticTrade current_trade_{};
-    std::vector<bool> acceptees_;
-    std::vector<int> discard_counts_;
+    /** By seat; false beyond the last seat. */
+    std::array<bool, 6> acceptees_{};
+    SeatList<int> discard_counts_;
     /** Seats that left the game (leave). */
     std::array<bool, 6> left_{};
     std::vector<Action> playable_actions_;

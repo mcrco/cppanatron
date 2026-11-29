@@ -1,7 +1,6 @@
 #include "cppanatron/board.hpp"
 
 #include <algorithm>
-#include <functional>
 #include <stdexcept>
 #include <string>
 
@@ -23,7 +22,9 @@ Board::Board(std::shared_ptr<const CatanMap> map) : map_(std::move(map)) {
     if (map_ == nullptr) {
         throw std::invalid_argument("board needs a map");
     }
-    board_buildable_ids_ = map_->land_nodes();
+    buildings_ = BuildingMap(*map_);
+    roads_ = RoadMap(*map_);
+    board_buildable_ids_ = NodeSet::all(*map_);
     // Like Catanatron, the robber starts on the first desert in tile order.
     for (int tile_index : map_->land_tile_indices()) {
         const auto index = static_cast<std::size_t>(tile_index);
@@ -49,13 +50,12 @@ void Board::move_robber(Coordinate coordinate) {
 }
 
 std::optional<Color> Board::node_color(int node_id) const {
-    const auto it = buildings_.find(node_id);
-    return it == buildings_.end() ? std::nullopt : std::optional(it->second.color);
+    const auto building = buildings_.get(node_id);
+    return building.has_value() ? std::optional(building->color) : std::nullopt;
 }
 
 std::optional<Color> Board::edge_color(Edge edge) const {
-    const auto it = roads_.find(edge.normalized());
-    return it == roads_.end() ? std::nullopt : std::optional(it->second);
+    return roads_.get(edge.normalized());
 }
 
 bool Board::is_enemy_node(int node_id, Color color) const {
@@ -77,14 +77,11 @@ bool Board::is_friendly_road(Edge edge, Color color) const {
 }
 
 bool Board::player_network_contains(Color color, int node_id) const {
-    const auto components = connected_components_.find(color);
-    if (components == connected_components_.end()) {
-        return false;
-    }
+    const Components& components = components_of(color);
     return std::any_of(
-        components->second.begin(),
-        components->second.end(),
-        [node_id](const std::set<int>& component) {
+        components.begin(),
+        components.end(),
+        [node_id](const NodeSet& component) {
             return component.contains(node_id);
         });
 }
@@ -101,8 +98,10 @@ std::vector<int> Board::buildable_node_ids(Color color, bool initial_build_phase
 
 std::vector<Edge> Board::buildable_edges(Color color) const {
     std::vector<Edge> result;
-    for (Edge edge : map_->land_edges()) {
-        if (roads_.contains(edge)) {
+    const auto& edges = map_->land_edges();
+    for (std::size_t slot = 0; slot < edges.size(); ++slot) {
+        const Edge edge = edges[slot];
+        if (roads_.at_slot(slot).has_value()) {
             continue;
         }
         // Roads extend from the player's network but never through an
@@ -140,29 +139,30 @@ void Board::build_settlement(Color color, int node_id, bool initial_build_phase)
     if (buildings_.contains(node_id)) {
         throw std::invalid_argument("building already exists at node");
     }
-    buildings_.emplace(node_id, BuildingState{color, Building::settlement});
+    buildings_.set(node_id, BuildingState{color, Building::settlement});
     if (initial_build_phase) {
-        connected_components_[color].push_back({node_id});
+        components_of(color).push_back(NodeSet(*map_, {node_id}));
     } else {
-        std::map<Color, std::vector<Edge>> adjacent_roads;
+        // Opponents' roads at the node, by color.
+        std::array<int, kColors.size()> adjacent_roads{};
         for (int neighbor : neighbors(node_id)) {
             const Edge edge = Edge{node_id, neighbor}.normalized();
             const auto owner = edge_color(edge);
             if (owner.has_value() && *owner != color) {
-                adjacent_roads[*owner].push_back(edge);
+                ++adjacent_roads[static_cast<std::size_t>(*owner)];
             }
         }
         // An opponent's settlement can split a road network. Rebuild the cut
         // player's components from the authoritative roads and buildings rather
         // than editing the cache incrementally, which earlier cuts and cycles
         // can leave with overlapping or missing nodes.
-        for (const auto& [road_color, edges] : adjacent_roads) {
-            if (edges.size() < 2) {
+        for (Color road_color : kColors) {
+            if (adjacent_roads[static_cast<std::size_t>(road_color)] < 2) {
                 continue;
             }
             rebuild_connected_components(road_color);
 
-            road_lengths_[road_color] = count_longest_road(road_color);
+            road_length_of(road_color) = count_longest_road(road_color);
             if (openhex_roads_) {
                 decide_longest_road();
                 continue;
@@ -172,7 +172,7 @@ void Board::build_settlement(Color color, int node_id, bool initial_build_phase)
             road_color_.reset();
             road_length_ = 0;
             for (Color candidate : road_order_) {
-                const int length = road_lengths_.at(candidate);
+                const int length = road_length_of(candidate).value();
                 if (!road_color_.has_value() || length > road_length_) {
                     road_color_ = candidate;
                     road_length_ = length;
@@ -191,11 +191,11 @@ void Board::build_road(Color color, Edge edge) {
     if (!contains(buildable_edges(color), edge)) {
         throw std::invalid_argument("invalid road placement");
     }
-    roads_.emplace(edge, color);
+    roads_.set(edge, color);
 
     const auto a_index = connected_component_index(edge.a, color);
     const auto b_index = connected_component_index(edge.b, color);
-    auto& components = connected_components_[color];
+    auto& components = components_of(color);
     std::size_t chosen_index{};
     if (!a_index.has_value() && !is_enemy_node(edge.a, color)) {
         if (!b_index.has_value()) {
@@ -212,8 +212,7 @@ void Board::build_road(Color color, Edge edge) {
     } else if (
         a_index.has_value() && b_index.has_value() && *a_index != *b_index) {
         chosen_index = *a_index;
-        components[chosen_index].insert(
-            components[*b_index].begin(), components[*b_index].end());
+        components[chosen_index].insert(components[*b_index]);
         components.erase(
             components.begin() + static_cast<std::ptrdiff_t>(*b_index));
         if (*b_index < chosen_index) {
@@ -229,16 +228,15 @@ void Board::build_road(Color color, Edge edge) {
 
     const int candidate_length =
         longest_acyclic_path(components[chosen_index], color);
-    if (!road_lengths_.contains(color)) {
+    if (!road_length_of(color).has_value()) {
         road_order_.push_back(color);
     }
     if (openhex_roads_) {
-        road_lengths_[color] = count_longest_road(color);
+        road_length_of(color) = count_longest_road(color);
         decide_longest_road();
         return;
     }
-    int& cached_length = road_lengths_[color];
-    cached_length = std::max(cached_length, candidate_length);
+    road_length_of(color) = std::max(road_length_of(color).value_or(0), candidate_length);
     if (candidate_length >= 5 && candidate_length > road_length_) {
         road_color_ = color;
         road_length_ = candidate_length;
@@ -246,28 +244,22 @@ void Board::build_road(Color color, Edge edge) {
 }
 
 void Board::build_city(Color color, int node_id) {
-    const auto it = buildings_.find(node_id);
-    if (it == buildings_.end() || it->second.color != color ||
-        it->second.building != Building::settlement) {
+    if (buildings_.get(node_id) != BuildingState{color, Building::settlement}) {
         throw std::invalid_argument("city requires a friendly settlement");
     }
-    it->second.building = Building::city;
+    buildings_.set(node_id, BuildingState{color, Building::city});
 }
 
 int Board::longest_road(Color color) const {
-    const auto length = road_lengths_.find(color);
-    return length == road_lengths_.end() ? 0 : length->second;
+    return road_length_of(color).value_or(0);
 }
 
 std::optional<std::size_t> Board::connected_component_index(
     int node_id,
     Color color) const {
-    const auto components = connected_components_.find(color);
-    if (components == connected_components_.end()) {
-        return std::nullopt;
-    }
-    for (std::size_t i = 0; i < components->second.size(); ++i) {
-        if (components->second[i].contains(node_id)) {
+    const Components& components = components_of(color);
+    for (std::size_t i = 0; i < components.size(); ++i) {
+        if (components[i].contains(node_id)) {
             return i;
         }
     }
@@ -282,11 +274,11 @@ void Board::rebuild_connected_components(Color color) {
         }
     }
 
-    std::vector<std::set<int>> components;
+    Components components;
     while (!unvisited.empty()) {
         std::vector<Edge> agenda{*unvisited.begin()};
         unvisited.erase(unvisited.begin());
-        std::set<int> component{agenda.front().a, agenda.front().b};
+        NodeSet component(*map_, {agenda.front().a, agenda.front().b});
         while (!agenda.empty()) {
             const Edge edge = agenda.back();
             agenda.pop_back();
@@ -299,7 +291,8 @@ void Board::rebuild_connected_components(Color color) {
                     if (next == unvisited.end()) {
                         continue;
                     }
-                    component.insert({next->a, next->b});
+                    component.insert(next->a);
+                    component.insert(next->b);
                     agenda.push_back(*next);
                     unvisited.erase(next);
                 }
@@ -313,32 +306,33 @@ void Board::rebuild_connected_components(Color color) {
         const bool connected = std::any_of(
             components.begin(),
             components.end(),
-            [node_id](const std::set<int>& component) {
-                return component.contains(node_id);
+            [node = node_id](const NodeSet& component) {
+                return component.contains(node);
             });
         if (building.color == color && !connected) {
-            components.push_back({node_id});
+            components.push_back(NodeSet(*map_, {node_id}));
         }
     }
-    connected_components_[color] = std::move(components);
+    components_of(color) = std::move(components);
 }
 
 int Board::longest_acyclic_path(
-    const std::set<int>& component,
+    const NodeSet& component,
     Color color) const {
     int best = 0;
-    std::set<Edge> used;
-    std::function<void(int, int)> visit = [&](int node, int length) {
+    // The roads of the walk so far, by edge slot.
+    InlineVector<std::uint8_t, kInlineEdges> used(map_->land_edges().size(), 0);
+    const auto visit = [&](const auto& self, int node, int length) -> void {
         bool able_to_navigate = false;
         for (int neighbor : neighbors(node)) {
-            const Edge edge = Edge{node, neighbor}.normalized();
-            if (!is_friendly_road(edge, color) ||
-                is_enemy_node(neighbor, color) || used.contains(edge)) {
+            const auto slot = static_cast<std::size_t>(map_->edge_slot(Edge{node, neighbor}));
+            if (roads_.at_slot(slot) != color ||
+                is_enemy_node(neighbor, color) || used[slot] != 0) {
                 continue;
             }
-            used.insert(edge);
-            visit(neighbor, length + 1);
-            used.erase(edge);
+            used[slot] = 1;
+            self(self, neighbor, length + 1);
+            used[slot] = 0;
             able_to_navigate = true;
         }
         if (!able_to_navigate) {
@@ -346,7 +340,7 @@ int Board::longest_acyclic_path(
         }
     };
     for (int node : component) {
-        visit(node, 0);
+        visit(visit, node, 0);
     }
     return best;
 }
@@ -414,10 +408,16 @@ void Board::restore(
             " does not connect to a building of its color");
     }
 
-    buildings_ = buildings;
-    roads_ = roads;
+    buildings_.clear();
+    for (const auto& [node_id, building] : buildings) {
+        buildings_.set(node_id, building);
+    }
+    roads_.clear();
+    for (const auto& [edge, color] : roads) {
+        roads_.set(edge, color);
+    }
     robber_coordinate_ = robber;
-    board_buildable_ids_ = map_->land_nodes();
+    board_buildable_ids_ = NodeSet::all(*map_);
     for (const auto& [node_id, building] : buildings_) {
         (void)building;
         board_buildable_ids_.erase(node_id);
@@ -425,8 +425,8 @@ void Board::restore(
             board_buildable_ids_.erase(neighbor);
         }
     }
-    connected_components_.clear();
-    road_lengths_.clear();
+    connected_components_.fill({});
+    road_lengths_.fill(std::nullopt);
     std::set<Color> colors;
     for (const auto& [node_id, building] : buildings_) {
         (void)node_id;
@@ -453,7 +453,7 @@ void Board::restore(
         if (!has_road) {
             continue;
         }
-        road_lengths_[color] = count_longest_road(color);
+        road_length_of(color) = count_longest_road(color);
         road_order_.push_back(color);
     }
     road_color_.reset();
@@ -469,7 +469,10 @@ void Board::set_longest_road_holder(std::optional<Color> color, std::optional<in
 }
 
 void Board::retire(Color color) {
-    std::erase(road_order_, color);
+    if (const auto entry = std::find(road_order_.begin(), road_order_.end(), color);
+        entry != road_order_.end()) {
+        road_order_.erase(entry);
+    }
     if (road_color_ == color) {
         road_color_.reset();
     }
@@ -479,37 +482,38 @@ void Board::retire(Color color) {
 int Board::count_longest_road(Color color) {
     int best = 0;
     if (!openhex_roads_) {
-        for (const auto& component : connected_components_[color]) {
+        for (const auto& component : components_of(color)) {
             best = std::max(best, longest_acyclic_path(component, color));
         }
         return best;
     }
-    std::set<int> ends;
+    NodeSet ends(*map_);
     for (const auto& [edge, owner] : roads_) {
         if (owner == color) {
             ends.insert(edge.a);
             ends.insert(edge.b);
         }
     }
-    std::set<Edge> used;
-    std::function<void(int, int)> visit = [&](int node, int length) {
+    // The roads of the walk so far, by edge slot.
+    InlineVector<std::uint8_t, kInlineEdges> used(map_->land_edges().size(), 0);
+    const auto visit = [&](const auto& self, int node, int length) -> void {
         best = std::max(best, length);
         for (int neighbor : neighbors(node)) {
-            const Edge edge = Edge{node, neighbor}.normalized();
-            if (!is_friendly_road(edge, color) || used.contains(edge)) {
+            const auto slot = static_cast<std::size_t>(map_->edge_slot(Edge{node, neighbor}));
+            if (roads_.at_slot(slot) != color || used[slot] != 0) {
                 continue;
             }
             if (is_enemy_node(neighbor, color)) {
                 best = std::max(best, length + 1);
                 continue;
             }
-            used.insert(edge);
-            visit(neighbor, length + 1);
-            used.erase(edge);
+            used[slot] = 1;
+            self(self, neighbor, length + 1);
+            used[slot] = 0;
         }
     };
     for (int node : ends) {
-        visit(node, 0);
+        visit(visit, node, 0);
     }
     return best;
 }
@@ -519,7 +523,7 @@ void Board::decide_longest_road() {
     int tied = 0;
     std::optional<Color> longest;
     for (Color candidate : road_order_) {
-        const int length = road_lengths_.at(candidate);
+        const int length = road_length_of(candidate).value();
         if (length > best) {
             best = length;
             tied = 1;
@@ -534,7 +538,7 @@ void Board::decide_longest_road() {
         return;
     }
     if (tied > 1) {
-        const bool holder_tied = road_color_.has_value() && road_lengths_.at(*road_color_) == best;
+        const bool holder_tied = road_color_.has_value() && road_length_of(*road_color_).value() == best;
         longest = holder_tied ? road_color_ : std::nullopt;
     }
     road_color_ = longest;
@@ -542,14 +546,13 @@ void Board::decide_longest_road() {
 }
 
 void Board::set_road_length(Color color, int length) {
-    const auto entry = road_lengths_.find(color);
-    if (entry == road_lengths_.end()) {
+    if (!road_length_of(color).has_value()) {
         throw std::invalid_argument("only a color with roads has a road length");
     }
     if (length < 0) {
         throw std::invalid_argument("road lengths must be >= 0");
     }
-    entry->second = length;
+    road_length_of(color) = length;
 }
 
 void Board::set_road_components(Color color, std::vector<std::set<int>> components) {
@@ -580,26 +583,35 @@ void Board::set_road_components(Color color, std::vector<std::set<int>> componen
             throw std::invalid_argument("a road is in no road network");
         }
     }
-    connected_components_[color] = std::move(components);
-    if (const auto length = road_lengths_.find(color); length != road_lengths_.end()) {
+    components_of(color).clear();
+    for (const auto& component : components) {
+        NodeSet nodes(*map_);
+        for (int node_id : component) {
+            nodes.insert(node_id);
+        }
+        components_of(color).push_back(std::move(nodes));
+    }
+    if (road_length_of(color).has_value()) {
         int best = 0;
-        for (const auto& component : connected_components_[color]) {
+        for (const auto& component : components_of(color)) {
             best = std::max(best, longest_acyclic_path(component, color));
         }
-        length->second = best;
+        road_length_of(color) = best;
     }
 }
 
-const std::vector<std::set<int>>& Board::road_components(Color color) const {
-    static const std::vector<std::set<int>> kNone;
-    const auto components = connected_components_.find(color);
-    return components == connected_components_.end() ? kNone : components->second;
+std::vector<std::set<int>> Board::road_components(Color color) const {
+    std::vector<std::set<int>> result;
+    for (const NodeSet& component : components_of(color)) {
+        result.push_back(component.to_set());
+    }
+    return result;
 }
 
 std::vector<std::pair<Color, int>> Board::road_lengths() const {
     std::vector<std::pair<Color, int>> result;
     for (Color color : road_order_) {
-        result.emplace_back(color, road_lengths_.at(color));
+        result.emplace_back(color, road_length_of(color).value());
     }
     return result;
 }

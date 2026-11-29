@@ -8,7 +8,9 @@
 #include <utility>
 #include <vector>
 
+#include "cppanatron/inline_vector.hpp"
 #include "cppanatron/map.hpp"
+#include "cppanatron/slots.hpp"
 
 namespace cppanatron {
 
@@ -18,6 +20,10 @@ struct BuildingState {
 
     auto operator<=>(const BuildingState&) const = default;
 };
+
+/** Buildings by node id and roads by edge (smaller node first), ascending like a std::map. */
+using BuildingMap = SlotMap<NodeSlots, BuildingState>;
+using RoadMap = SlotMap<EdgeSlots, Color>;
 
 class Board {
 public:
@@ -30,10 +36,8 @@ public:
     [[nodiscard]] const std::shared_ptr<const CatanMap>& shared_map() const noexcept {
         return map_;
     }
-    [[nodiscard]] const std::map<int, BuildingState>& buildings() const noexcept {
-        return buildings_;
-    }
-    [[nodiscard]] const std::map<Edge, Color>& roads() const noexcept { return roads_; }
+    [[nodiscard]] const BuildingMap& buildings() const noexcept { return buildings_; }
+    [[nodiscard]] const RoadMap& roads() const noexcept { return roads_; }
     [[nodiscard]] Coordinate robber_coordinate() const noexcept { return robber_coordinate_; }
     void move_robber(Coordinate coordinate);
 
@@ -96,7 +100,7 @@ public:
      */
     void set_road_components(Color color, std::vector<std::set<int>> components);
     /** A color's road networks (node sets), in order. */
-    [[nodiscard]] const std::vector<std::set<int>>& road_components(Color color) const;
+    [[nodiscard]] std::vector<std::set<int>> road_components(Color color) const;
     /** Cached road lengths in the order colors built their first road. */
     [[nodiscard]] std::vector<std::pair<Color, int>> road_lengths() const;
     /** The length Longest Road was last won with (0 without a holder). */
@@ -123,19 +127,37 @@ private:
         Color color) const;
     void rebuild_connected_components(Color color);
     [[nodiscard]] int longest_acyclic_path(
-        const std::set<int>& component,
+        const NodeSet& component,
         Color color) const;
+    /** A color's road networks, in order (two to start with; cuts add more). */
+    using Components = InlineVector<NodeSet, 4>;
+    [[nodiscard]] Components& components_of(Color color) noexcept {
+        return connected_components_[static_cast<std::size_t>(color)];
+    }
+    [[nodiscard]] const Components& components_of(Color color) const noexcept {
+        return connected_components_[static_cast<std::size_t>(color)];
+    }
+    /** A color's cached road length; none until it builds a road. */
+    [[nodiscard]] std::optional<int>& road_length_of(Color color) noexcept {
+        return road_lengths_[static_cast<std::size_t>(color)];
+    }
+    [[nodiscard]] const std::optional<int>& road_length_of(Color color) const noexcept {
+        return road_lengths_[static_cast<std::size_t>(color)];
+    }
 
+    // A search copies the board for every node of its tree: the state below
+    // is stored inside the board (see slots.hpp), by color where it was a
+    // std::map keyed by color, so that a copy allocates nothing.
     std::shared_ptr<const CatanMap> map_;
-    std::map<int, BuildingState> buildings_;
-    std::map<Edge, Color> roads_;
-    std::map<Color, std::vector<std::set<int>>> connected_components_;
-    std::map<Color, int> road_lengths_;
+    BuildingMap buildings_;
+    RoadMap roads_;
+    std::array<Components, kColors.size()> connected_components_;
+    std::array<std::optional<int>, kColors.size()> road_lengths_;
     /**
      * Colors in the order they built their first road: Catanatron's
      * road_lengths dict order, which decides ties after a cut.
      */
-    std::vector<Color> road_order_;
+    InlineVector<Color, kColors.size()> road_order_;
     /**
      * OpenHex's Longest Road, among the colors of road_order_: the one
      * longest road of five or more; on a tie the holder if it is one of the
@@ -151,7 +173,7 @@ private:
     bool openhex_roads_{false};
     std::optional<Color> road_color_;
     int road_length_{};
-    std::set<int> board_buildable_ids_;
+    NodeSet board_buildable_ids_;
     Coordinate robber_coordinate_{};
 };
 

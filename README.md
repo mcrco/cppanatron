@@ -246,6 +246,25 @@ noise draws fresh Dirichlet noise at every root, and `root_priors(id)` returns
 the root's priors without it (the tree keeps the network's). `reroot` is for
 PUCT roots: Sequential Halving plans its visits from an empty root.
 
+Two `SearchConfig` settings say how a search with several leaves per round
+(`max_pending` > 1) treats the leaves awaiting evaluation; off (the
+defaults) the search is the one before they existed. A descent can reach
+such a leaf (a collision). At `collision_retries` 0 the search's round ends
+there, with the leaves it has. Above 0 the descent is given up and the next
+made at once: it leaves one visit on every node it went through, so the
+selections that led there find that line a visit less attractive, the round
+ends when it has its leaves or after more than `collision_retries`
+collisions in a row, and the visits are then taken back (a collision is no
+simulation: a search still makes exactly its budget, and its final counts
+hold none of them). Forced playouts then pass over a root action whose own
+evaluation is awaited. `exclude_inflight` keeps the visits in flight (the
+awaited leaves', and those of given-up descents) out of the value means:
+a node's mean, first-play urgency and a chance node's average read
+evaluated visits only, while exploration still divides by all visits; off,
+a visit in flight is a visit worth 0 to every seat until its value arrives.
+`SearchStats.collisions` counts the collisions of a search and
+`SearchStats.in_flight` the visits in flight (0 with nothing pending).
+
 Two more settings shape a PUCT root's exploration, in `SearchConfig` and per
 search (`add(..., root_policy_temperature=, forced_playouts=)`, `reroot`
 alike); a Gumbel root refuses both. `root_policy_temperature` T (1 = off)

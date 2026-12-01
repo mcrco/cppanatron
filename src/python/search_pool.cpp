@@ -118,6 +118,14 @@ void bind_search_pool(nb::module_& module) {
         "  selected before PUCT is asked, the one furthest below first; the prior is\n"
         "  the one the root selects by, and visits include leaves awaiting\n"
         "  evaluation. An action without a visit is not forced.\n"
+        "collision_retries: 0 ends a search's round at the first descent that reaches\n"
+        "  a leaf still awaiting evaluation. Above 0 such a descent is given up and\n"
+        "  the next made at once, with one visit left on its path until the round's\n"
+        "  leaves are issued (then taken back), up to this many collisions in a row;\n"
+        "  forced playouts then pass over a root action awaiting its evaluation.\n"
+        "exclude_inflight: value means (first-play urgency, chance averages, Q) are\n"
+        "  over evaluated visits only; visits in flight still count in the visit\n"
+        "  counts exploration divides by. Off, a visit in flight is worth 0.\n"
         "free_backlog: the most tree nodes that remove, advance and reroot may leave\n"
         "  for the pool's threads to free (at the next collect, or when more would\n"
         "  pass it) instead of freeing them in the call; 0, or one thread: all in the\n"
@@ -136,13 +144,13 @@ void bind_search_pool(nb::module_& module) {
                bool gumbel_rescale_values, int determinizations, int max_players, double fpu_value,
                double fpu_reduction, bool skip_forced, bool release_games, int threads,
                bool transpositions, double root_policy_temperature, double forced_playouts,
-               int free_backlog, WorldChoice world_choice) {
+               int free_backlog, WorldChoice world_choice, int collision_retries, bool exclude_inflight) {
                 new (self) SearchConfig{
                     c_puct, simulations, max_pending, root, dirichlet_alpha, dirichlet_fraction,
                     gumbel_considered, gumbel_scale, gumbel_c_visit, gumbel_c_scale,
                     gumbel_rescale_values, determinizations, max_players, fpu_value, fpu_reduction,
                     skip_forced, release_games, threads, transpositions, root_policy_temperature,
-                    forced_playouts, free_backlog, world_choice};
+                    forced_playouts, free_backlog, world_choice, collision_retries, exclude_inflight};
             },
             nb::kw_only(), nb::arg("c_puct") = defaults.c_puct,
             nb::arg("simulations") = defaults.simulations,
@@ -163,7 +171,9 @@ void bind_search_pool(nb::module_& module) {
             nb::arg("root_policy_temperature") = defaults.root_policy_temperature,
             nb::arg("forced_playouts") = defaults.forced_playouts,
             nb::arg("free_backlog") = defaults.free_backlog,
-            nb::arg("world_choice") = defaults.world_choice)
+            nb::arg("world_choice") = defaults.world_choice,
+            nb::arg("collision_retries") = defaults.collision_retries,
+            nb::arg("exclude_inflight") = defaults.exclude_inflight)
         .def_rw("c_puct", &SearchConfig::c_puct)
         .def_rw("simulations", &SearchConfig::simulations)
         .def_rw("max_pending", &SearchConfig::max_pending)
@@ -187,6 +197,8 @@ void bind_search_pool(nb::module_& module) {
         .def_rw("forced_playouts", &SearchConfig::forced_playouts)
         .def_rw("free_backlog", &SearchConfig::free_backlog)
         .def_rw("world_choice", &SearchConfig::world_choice)
+        .def_rw("collision_retries", &SearchConfig::collision_retries)
+        .def_rw("exclude_inflight", &SearchConfig::exclude_inflight)
         .def("__repr__", [](const SearchConfig& c) {
             return nb::str(
                        "SearchConfig(c_puct={}, simulations={}, max_pending={}, root={!r}, "
@@ -195,14 +207,15 @@ void bind_search_pool(nb::module_& module) {
                        "gumbel_rescale_values={}, determinizations={}, world_choice={!r}, max_players={}, "
                        "fpu_value={}, fpu_reduction={}, skip_forced={}, release_games={}, threads={}, "
                        "transpositions={}, root_policy_temperature={}, forced_playouts={}, "
-                       "free_backlog={})")
+                       "free_backlog={}, collision_retries={}, exclude_inflight={})")
                 .format(
                     c.c_puct, c.simulations, c.max_pending, c.root, c.dirichlet_alpha,
                     c.dirichlet_fraction, c.gumbel_considered, c.gumbel_scale, c.gumbel_c_visit,
                     c.gumbel_c_scale, c.gumbel_rescale_values, c.determinizations, c.world_choice,
                     c.max_players,
                     c.fpu_value, c.fpu_reduction, c.skip_forced, c.release_games, c.threads,
-                    c.transpositions, c.root_policy_temperature, c.forced_playouts, c.free_backlog);
+                    c.transpositions, c.root_policy_temperature, c.forced_playouts, c.free_backlog,
+                    c.collision_retries, c.exclude_inflight);
         });
 
     nb::class_<SearchStats>(module, "SearchStats", "Counters of one search.")
@@ -220,6 +233,10 @@ void bind_search_pool(nb::module_& module) {
         .def_ro("max_depth", &SearchStats::max_depth)
         .def_ro("mean_depth", &SearchStats::mean_depth)
         .def_ro("tree_bytes", &SearchStats::tree_bytes, "Tree storage excluding the games' heap.")
+        .def_ro("collisions", &SearchStats::collisions,
+                "Descents that reached a leaf still awaiting its evaluation.")
+        .def_ro("in_flight", &SearchStats::in_flight,
+                "exclude_inflight: visits in flight over the tree's nodes (0 with nothing pending).")
         .def_ro("lane", &SearchStats::lane, "The worker thread the search runs on.");
 
     nb::class_<EvalCacheStats>(module, "EvalCacheStats", "An EvalCache's counts since it was made.")

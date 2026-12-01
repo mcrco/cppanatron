@@ -145,6 +145,36 @@ struct SearchConfig {
      * two-player position is; add throws std::invalid_argument otherwise.
      */
     WorldChoice world_choice{WorldChoice::sample};
+    /**
+     * What a search does when a descent reaches a leaf that is still
+     * awaiting its evaluation (a collision; max_pending > 1). At 0 the
+     * search's round ends there, with the leaves it has so far. Above 0 the
+     * descent is given up instead and the next one made at once: it leaves
+     * one visit on every node it went through, the awaited leaf too, so the
+     * selection that led there finds that line a visit less attractive, and
+     * the round ends only when it has all its leaves or after more than this
+     * many collisions in a row (a tree with one open line cannot spin).
+     * These visits are taken back when the round's leaves are all issued: a
+     * collision is no simulation, so a search still ends with exactly its
+     * budget of them, and its final statistics hold nothing of the
+     * collisions but the order they gave the simulations. Forced playouts
+     * (forced_playouts) then also pass over a root action whose own
+     * evaluation is awaited. Random outcomes on a given-up descent are drawn
+     * from the search's stream as on any other.
+     */
+    int collision_retries{0};
+    /**
+     * Keep the visits in flight (of leaves awaiting evaluation, and of the
+     * descents collision_retries gave up) out of the value means selection
+     * reads: a node's mean is over its evaluated visits alone, a node with
+     * none yet counts as unvisited (first-play urgency, a chance node's
+     * average over its visited outcomes), and the visit counts that
+     * exploration divides by still include them. Off, a visit in flight
+     * counts as a visit worth 0 to every seat until its value arrives (a
+     * virtual loss). Only selection within a round differs: final statistics
+     * have no visit in flight either way.
+     */
+    bool exclude_inflight{false};
 };
 
 /**
@@ -185,6 +215,17 @@ struct SearchStats {
     std::uint64_t tree_bytes{};
     /** The worker thread this search runs on. */
     std::uint32_t lane{};
+    /**
+     * Descents that reached a leaf still awaiting its evaluation: each ended
+     * its round, or with SearchConfig::collision_retries was given up for
+     * the next.
+     */
+    std::uint64_t collisions{};
+    /**
+     * With SearchConfig::exclude_inflight: the visits in flight, summed over
+     * the tree's nodes. 0 whenever the search has no leaf awaiting evaluation.
+     */
+    std::uint64_t in_flight{};
 };
 
 /**

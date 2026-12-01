@@ -304,6 +304,14 @@ struct Tree {
     std::vector<Node> nodes;
     std::vector<TreeEdge> edges;
     /**
+     * Per node, how many of its visits are still in flight: of leaves
+     * awaiting evaluation and of descents that ran into one
+     * (SearchConfig::exclude_inflight; empty when the option is off, and
+     * shorter than `nodes` where no node beyond has had any). All zero
+     * whenever the search has nothing pending.
+     */
+    std::vector<std::uint32_t> inflight;
+    /**
      * Decision and terminal nodes at depth two or more by fingerprint, so a
      * position another order of actions reaches again is searched once
      * (SearchConfig::transpositions). Empty when the option is off.
@@ -486,6 +494,8 @@ struct Search {
     std::uint64_t evaluations{};
     std::uint64_t depth_sum{};
     std::uint32_t max_depth{};
+    /** Descents that reached a leaf awaiting its evaluation. */
+    std::uint64_t collisions{};
 };
 
 /**
@@ -656,6 +666,9 @@ struct SearchPool::Impl {
             throw std::invalid_argument("first-play urgency settings must be finite");
         }
         check_root(config.root_policy_temperature, config.forced_playouts);
+        if (config.collision_retries < 0) {
+            throw std::invalid_argument("collision_retries must be non-negative");
+        }
         if (codec->size() >= kNone) {
             throw std::invalid_argument("action space is too large");
         }
@@ -1046,28 +1059,55 @@ struct SearchPool::Impl {
     }
 
     /**
+     * The visits of a node that have a value behind them: all of them, or
+     * with SearchConfig::exclude_inflight all but those in flight.
+     */
+    static std::uint32_t valued(const Tree& tree, std::uint32_t node) {
+        const std::uint32_t visits = tree.nodes[node].visits;
+        return node < tree.inflight.size() ? visits - tree.inflight[node] : visits;
+    }
+
+    /** A node's mean value for `seat` over its valued visits, of which it has some. */
+    static double mean(const Tree& tree, std::uint32_t node, int seat) {
+        return tree.nodes[node].value_sum[static_cast<std::size_t>(seat)] / valued(tree, node);
+    }
+
+    /** Count (or take back) one in-flight visit of every node of `path`. */
+    void fly(Tree& tree, std::span<const std::uint32_t> path, bool add) const {
+        if (!config.exclude_inflight) {
+            return;
+        }
+        for (const std::uint32_t n : path) {
+            if (n >= tree.inflight.size()) {
+                tree.inflight.resize(tree.nodes.size(), 0);
+            }
+            tree.inflight[n] += add ? 1U : ~0U;
+        }
+    }
+
+    /**
      * A child's value for `seat`; chance children average their visited
      * outcomes, renormalized over the visited probability. nullopt if unvisited.
      */
     static std::optional<double> child_value(const Tree& tree, std::uint32_t child, int seat) {
-        if (child == kNone || tree.nodes[child].visits == 0) {
+        if (child == kNone || valued(tree, child) == 0) {
             return std::nullopt;
         }
         const Node& node = tree.nodes[child];
         if (node.kind != NodeKind::chance) {
-            return mean(node, seat);
+            return mean(tree, child, seat);
         }
         double weight = 0.0;
         double value = 0.0;
         for (std::uint32_t e = node.first_edge; e < node.first_edge + node.num_edges; ++e) {
             const std::uint32_t outcome = tree.edges[e].child;
-            if (outcome != kNone && tree.nodes[outcome].visits > 0) {
+            if (outcome != kNone && valued(tree, outcome) > 0) {
                 weight += tree.edges[e].prior;
-                value += tree.edges[e].prior * mean(tree.nodes[outcome], seat);
+                value += tree.edges[e].prior * mean(tree, outcome, seat);
             }
         }
         if (weight <= kTiny) {
-            return mean(node, seat);
+            return mean(tree, child, seat);
         }
         return value / weight;
     }
@@ -1096,7 +1136,9 @@ struct SearchPool::Impl {
             for (std::uint32_t e = node.first_edge; e < node.first_edge + node.num_edges; ++e) {
                 const TreeEdge& edge = tree.edges[e];
                 const std::uint32_t visits = edge_visits(tree, edge);
-                if (visits == 0) {
+                // With collision retries, not one whose own evaluation is awaited either:
+                // a descent to it would only collide.
+                if (visits == 0 || (config.collision_retries > 0 && tree.nodes[edge.child].pending)) {
                     continue;
                 }
                 const double missing =
@@ -1112,7 +1154,8 @@ struct SearchPool::Impl {
         }
         double fpu = config.fpu_value;
         if (fpu < 0.0 || fpu > 1.0) {
-            fpu = (node.visits > 0 ? mean(node, seat) : 1.0 / tree.players) - config.fpu_reduction;
+            fpu = (valued(tree, node_index) > 0 ? mean(tree, node_index, seat) : 1.0 / tree.players) -
+                  config.fpu_reduction;
         }
         const double exploration = config.c_puct * std::sqrt(static_cast<double>(total) + 1.0);
         std::uint32_t best = node.first_edge;
@@ -1493,6 +1536,26 @@ struct SearchPool::Impl {
             return;
         }
         const bool likely = !search.weights.empty();
+        // Descents that ran into a leaf awaiting evaluation
+        // (SearchConfig::collision_retries): each leaves a visit on every node
+        // it passed, which turns the next descents elsewhere, until this
+        // round's leaves are all issued. Then the visits are taken back,
+        // whichever way the round ends: a collision is no simulation.
+        thread_local std::vector<std::pair<std::uint32_t, std::uint32_t>> collided;
+        collided.clear();
+        struct TakeBack {
+            const Impl& impl;
+            Search& search;
+            ~TakeBack() {
+                for (const auto& [world, n] : collided) {
+                    Tree& tree = search.worlds[world];
+                    --tree.nodes[n].visits;
+                    impl.fly(tree, std::span<const std::uint32_t>(&n, 1), false);
+                }
+                collided.clear();
+            }
+        } take_back{*this, search};
+        int collisions = 0;
         while (issued < quota && search.started < search.budget) {
             std::optional<std::size_t> root_edge;
             if (search.gumbel.has_value()) {
@@ -1528,8 +1591,18 @@ struct SearchPool::Impl {
             }
             if (descent.stop == Stop::collision) {
                 unpop();
-                break;
+                ++search.collisions;
+                if (collisions++ >= config.collision_retries) {
+                    break;
+                }
+                for (const std::uint32_t n : path) {
+                    ++tree.nodes[n].visits;
+                    collided.emplace_back(world, n);
+                }
+                fly(tree, path, true);
+                continue;
             }
+            collisions = 0;
             ++search.started;
             if (likely) {
                 ++dealt[world];
@@ -1540,6 +1613,7 @@ struct SearchPool::Impl {
                 for (const std::uint32_t n : path) {
                     ++tree.nodes[n].visits;
                 }
+                fly(tree, path, true);
                 search.issued.push_back(
                     {world, descent.node, false,
                      root_edge.has_value() ? static_cast<std::uint32_t>(*root_edge) : kNone, path});
@@ -1553,7 +1627,7 @@ struct SearchPool::Impl {
             } else {
                 for (int seat = 0; seat < search.players; ++seat) {
                     values[static_cast<std::size_t>(seat)] =
-                        node.visits > 0 ? mean(node, seat) : 1.0 / search.players;
+                        valued(tree, descent.node) > 0 ? mean(tree, descent.node, seat) : 1.0 / search.players;
                 }
             }
             backup(tree, path, values, true);
@@ -1564,7 +1638,7 @@ struct SearchPool::Impl {
     }
 
     /** Undo the issue of a leaf that will not be evaluated. */
-    static void withdraw(Search& search, const Leaf& leaf) {
+    void withdraw(Search& search, const Leaf& leaf) const {
         Tree& tree = search.worlds[leaf.world];
         tree.nodes[leaf.node].pending = false;
         --search.pending;
@@ -1574,6 +1648,7 @@ struct SearchPool::Impl {
         for (const std::uint32_t n : leaf.path) {
             --tree.nodes[n].visits;
         }
+        fly(tree, leaf.path, false);
         --search.started;
         if (leaf.root_edge != kNone && search.gumbel.has_value()) {
             search.gumbel->queue.push_back(leaf.root_edge);
@@ -1620,6 +1695,7 @@ struct SearchPool::Impl {
             }
         } else {
             backup(tree, leaf.path, absolute, false);
+            fly(tree, leaf.path, false);
             ++search.completed;
             record_depth(search, tree.nodes[leaf.node]);
         }
@@ -2119,6 +2195,7 @@ struct SearchPool::Impl {
         search.evaluations = 0;
         search.depth_sum = 0;
         search.max_depth = 0;
+        search.collisions = 0;
         prepare_root(search, std::nullopt);
         if (options != nullptr) {
             // A root that already has its visits runs no simulation.
@@ -2297,6 +2374,7 @@ struct SearchPool::Impl {
         result.worlds = static_cast<std::uint32_t>(search.worlds.size());
         result.lane = static_cast<std::uint32_t>(search.lane);
         result.max_depth = search.max_depth;
+        result.collisions = search.collisions;
         result.mean_depth = search.simulations == 0
             ? 0.0
             : static_cast<double>(search.depth_sum) / static_cast<double>(search.simulations);
@@ -2310,7 +2388,9 @@ struct SearchPool::Impl {
                 result.chance_nodes += node.kind == NodeKind::chance;
                 result.games += node.game != nullptr;
             }
-            result.tree_bytes += tree.nodes.capacity() * sizeof(Node) + tree.edges.capacity() * sizeof(TreeEdge);
+            result.tree_bytes += tree.nodes.capacity() * sizeof(Node) + tree.edges.capacity() * sizeof(TreeEdge) +
+                tree.inflight.capacity() * sizeof(std::uint32_t);
+            result.in_flight += std::accumulate(tree.inflight.begin(), tree.inflight.end(), std::uint64_t{0});
             if (!tree.table.empty()) {
                 // Hash nodes (key, index, chain link) and the bucket array.
                 result.tree_bytes +=

@@ -3417,8 +3417,387 @@ void test_eval_cache_never_serves_another_network() {
     require(failures == 1 && fragile.done(id) && fragile.stats(id).simulations == 80, "and the search finishes");
 }
 
+// ---------------------------------------------------------------- collisions
+// (SearchConfig::collision_retries, SearchConfig::exclude_inflight)
+
+/** What one search did, round by round, with the counts checked on the way. */
+struct Driven {
+    /** Rounds of simulations (the root's own evaluation is not one). */
+    int rounds{};
+    /** Rounds that ended with fewer leaves than the search could still send. */
+    int cut{};
+    /** The fewest and the most leaves of a round that was not the last. */
+    std::size_t fewest{std::numeric_limits<std::size_t>::max()};
+    std::uint64_t collisions{};
+    std::uint64_t nodes{};
+    double mean_depth{};
+    std::vector<std::uint32_t> visits;
+    std::vector<double> q;
+};
+
+/**
+ * Run search `id`, alone in `pool`, to its end. After every collect the
+ * root's visits are the finished simulations plus the leaves in flight and
+ * nothing else (a descent given up after a collision has left no visit), and
+ * after every apply there is no visit in flight.
+ */
+Driven drive(SearchPool& pool, std::int64_t id, int players, const Evaluator& evaluate, int budget, int max_pending) {
+    Driven result;
+    std::vector<float> observations(static_cast<std::size_t>(max_pending) * pool.observation_size());
+    std::vector<std::int64_t> ids(static_cast<std::size_t>(max_pending));
+    const std::size_t width = pool.action_size();
+    const auto seats_wide = static_cast<std::size_t>(players);
+    const std::uint32_t carried = total(pool.visits(id));
+    bool root_round = carried == 0 && pool.stats(id).evaluations == 0;
+    while (true) {
+        const std::uint32_t before = total(pool.visits(id)) - carried;
+        const std::size_t rows = pool.collect(observations, ids);
+        if (rows == 0) {
+            break;
+        }
+        const SearchStats issued = pool.stats(id);
+        if (!root_round) {
+            require(total(pool.visits(id)) - carried == issued.simulations + rows,
+                    "after collect the root counts the finished simulations and the leaves in flight, no more");
+            const auto could = static_cast<std::size_t>(std::min(max_pending, budget - static_cast<int>(before)));
+            require(rows <= could, "a round has at most max_pending leaves and never more than the budget leaves");
+            ++result.rounds;
+            // Simulations that ended at a finished game sent no leaf: they are not a cut.
+            const auto started = static_cast<std::size_t>(total(pool.visits(id)) - carried - before);
+            if (started < could) {
+                ++result.cut;
+                result.fewest = std::min(result.fewest, rows);
+            }
+            if (pool.config().exclude_inflight) {
+                require(issued.in_flight >= rows, "every leaf in flight is counted on its whole path");
+            }
+        }
+        if (!pool.config().exclude_inflight) {
+            require(issued.in_flight == 0, "visits in flight are counted apart only with exclude_inflight");
+        }
+        std::vector<float> logits(rows * width);
+        std::vector<float> values(rows * seats_wide);
+        for (std::size_t row = 0; row < rows; ++row) {
+            evaluate(
+                pool.pending_game(row), std::span<float>(logits).subspan(row * width, width),
+                std::span<float>(values).subspan(row * seats_wide, seats_wide));
+        }
+        pool.apply(logits, values);
+        const SearchStats applied = pool.stats(id);
+        require(pool.pending() == 0 && applied.in_flight == 0, "after apply nothing is in flight");
+        require(total(pool.visits(id)) - carried == applied.simulations,
+                "after apply the root's visits are the finished simulations");
+        root_round = false;
+    }
+    const SearchStats stats = pool.stats(id);
+    require(pool.done(id) && pool.pending() == 0, "the search ends with nothing pending");
+    require(stats.simulations == static_cast<std::uint64_t>(budget) &&
+                total(pool.visits(id)) - carried == static_cast<std::uint32_t>(budget),
+            "a search runs exactly its budget of simulations, whatever collided");
+    require(stats.evaluations <= static_cast<std::uint64_t>(budget) + 1, "no simulation is evaluated twice");
+    result.collisions = stats.collisions;
+    result.nodes = stats.nodes;
+    result.mean_depth = stats.mean_depth;
+    result.visits = pool.visits(id);
+    result.q = pool.q(id);
+    return result;
+}
+
+/**
+ * Below the root too, no visit is left over: a visited child that is a
+ * decision carries one visit of its own (its evaluation) and those of its
+ * actions, so re-rooted there the new root's visits are the child's less
+ * one (less none where the child has a single action and was never
+ * evaluated). Walks down the most visited building actions.
+ */
+void require_exact_subtrees(SearchPool& pool, std::int64_t id, const ActionCodec& codec, Game position) {
+    int levels = 0;
+    for (; levels < 4; ++levels) {
+        const std::size_t chosen = most_visited_build(pool, id, codec, position);
+        if (chosen >= codec.size()) {
+            break;
+        }
+        const std::uint32_t child = pool.visits(id)[chosen];
+        if (child < 2 || !pool.reroot(id, chosen, SearchOptions{1, {}, {}})) {
+            break;
+        }
+        position.execute(codec.decode(position, chosen));
+        // A position with one action is expanded without an evaluation (skip_forced).
+        const std::uint32_t own = position.playable_actions().size() == 1 ? 0 : 1;
+        require(pool.done(id) && total(pool.visits(id)) == child - own,
+                "a child's visits are its own evaluation and its actions' visits: no collision left one behind");
+    }
+    require(levels >= 1, "the check went below the root");
+}
+
+/**
+ * collision_retries: a descent that reaches a leaf awaiting evaluation is
+ * given up and the next made at once, so rounds fill; the search still runs
+ * exactly its simulations, leaves no visit behind, and is the same search
+ * for the same seed. At 0 (and exclude_inflight off) the search is the one
+ * before the options existed: the pinned searches of the tests above run
+ * with the defaults, and the pins here are of the engine before the options,
+ * at self-play's settings (many leaves per round, forced playouts, noise).
+ */
+void test_collision_retries_fill_the_rounds() {
+    struct Fixture {
+        Game game;
+        int players;
+        std::uint64_t pin;
+    };
+    const std::vector<Fixture> fixtures{
+        {hand_position({4, 4, 0, 0, 0}), 4, 0x438dc9420b8eac10ULL},
+        {play_random(2, 5, 200).game, 2, 0x3d4ea6a3a5e4a7d6ULL},
+    };
+    const int budget = 400;
+    const int max_pending = 64;
+    const auto digest = [](const Driven& driven) {
+        std::uint64_t hash = mix(driven.nodes, static_cast<std::uint64_t>(driven.rounds));
+        for (std::size_t i = 0; i < driven.visits.size(); ++i) {
+            hash = mix(hash, driven.visits[i]);
+            hash = mix(hash, std::bit_cast<std::uint64_t>(driven.q[i]));
+        }
+        return hash;
+    };
+    for (const Fixture& fixture : fixtures) {
+        const auto codec = std::make_shared<FlatActionCodec>(fixture.players, MapType::base);
+        const auto searched = [&](int retries, bool exclude, bool check_subtrees = false) {
+            SearchConfig config;
+            config.simulations = budget;
+            config.max_pending = max_pending;
+            config.dirichlet_alpha = 0.3;
+            config.forced_playouts = 2.0;
+            config.max_players = fixture.players;
+            config.collision_retries = retries;
+            config.exclude_inflight = exclude;
+            SearchPool pool(codec, std::make_shared<ToyEncoder>(), config);
+            const auto id = pool.add(fixture.game, 3);
+            const Driven driven = drive(pool, id, fixture.players, hashed_evaluator(fixture.players), budget, max_pending);
+            if (check_subtrees) {
+                require_exact_subtrees(pool, id, *codec, fixture.game);
+            }
+            return driven;
+        };
+        const auto same = [](const Driven& a, const Driven& b) {
+            // q bit for bit: an action without a visit has none (NaN).
+            return a.visits == b.visits && a.nodes == b.nodes && a.rounds == b.rounds &&
+                a.collisions == b.collisions && a.mean_depth == b.mean_depth &&
+                std::equal(a.q.begin(), a.q.end(), b.q.begin(), b.q.end(), [](double x, double y) {
+                    return std::bit_cast<std::uint64_t>(x) == std::bit_cast<std::uint64_t>(y);
+                });
+        };
+        const Driven off = searched(0, false, true);
+        if (digest(off) != fixture.pin) {
+            std::cerr << "search with the collision options off: digest 0x" << std::hex << digest(off) << std::dec << '\n';
+        }
+        require(digest(off) == fixture.pin, "with the collision options off the search is the pinned one");
+        require(off.cut > 0 && off.collisions == static_cast<std::uint64_t>(off.cut),
+                "the fixture collides: without retries every collision ends its round short");
+        for (const bool exclude : {false, true}) {
+            const Driven on = searched(8, exclude, true);
+            require(same(on, searched(8, exclude)), "a search with collision retries is the same for the same seed");
+            require(on.collisions > 0 && on.rounds < off.rounds,
+                    "descents collide and are given up, and the search needs fewer rounds for it");
+            require(on.cut < off.cut, "fewer rounds end short");
+            require(on.visits != off.visits, "the simulations went elsewhere than without retries");
+        }
+        // exclude_inflight alone: the same guarantees, another search.
+        const Driven excluded = searched(0, true, true);
+        require(same(excluded, searched(0, true)), "a search with exclude_inflight is the same for the same seed");
+        require(excluded.visits != off.visits, "values without the visits in flight select differently");
+    }
+}
+
+/**
+ * A tree with one open line cannot spin: at a root whose only action is the
+ * roll, once every outcome sampled is awaiting its evaluation each further
+ * descent collides, and the round ends after collision_retries of them in a
+ * row. Cancelling such a round takes every visit in flight back.
+ */
+void test_collision_retries_are_bounded() {
+    Game game(seats(2), MapType::base, 9);
+    std::mt19937_64 rng(9);
+    for (int step = 0;; ++step) {
+        const auto& actions = game.playable_actions();
+        if (step > 40 && actions.size() == 1 && actions.front().type == ActionType::roll) {
+            break;
+        }
+        game.execute(actions[rng() % actions.size()]);
+        require(!game.winning_color().has_value(), "the random game must still be on");
+    }
+    const auto codec = std::make_shared<FlatActionCodec>(2, MapType::base);
+    const int retries = 1000;
+    for (const bool exclude : {false, true}) {
+        SearchConfig config;
+        config.simulations = 200;
+        config.max_pending = 64;
+        config.max_players = 2;
+        config.collision_retries = retries;
+        config.exclude_inflight = exclude;
+        SearchPool pool(codec, std::make_shared<ToyEncoder>(), config);
+        const auto id = pool.add(game, 4);
+        std::vector<float> observations(64 * pool.observation_size());
+        std::vector<std::int64_t> ids(64);
+        const Evaluator evaluate = hashed_evaluator(2);
+        const auto answer = [&](std::size_t rows) {
+            std::vector<float> logits(rows * codec->size());
+            std::vector<float> values(rows * 2);
+            for (std::size_t row = 0; row < rows; ++row) {
+                evaluate(
+                    pool.pending_game(row), std::span<float>(logits).subspan(row * codec->size(), codec->size()),
+                    std::span<float>(values).subspan(row * 2, 2));
+            }
+            pool.apply(logits, values);
+        };
+        require(pool.collect(observations, ids) == 1, "the root's own evaluation");
+        answer(1);
+        // Dice totals 2 to 12: at most eleven outcomes, each a leaf, then nothing but collisions.
+        const std::size_t rows = pool.collect(observations, ids);
+        SearchStats stats = pool.stats(id);
+        require(rows >= 1 && rows <= 11, "one leaf per outcome of the roll");
+        require(stats.collisions > static_cast<std::uint64_t>(retries) &&
+                    stats.collisions <= (rows + 1) * static_cast<std::uint64_t>(retries + 1),
+                "the round ended after collision_retries collisions in a row");
+        require(total(pool.visits(id)) == rows, "the collisions left no visit at the root");
+        require(exclude ? stats.in_flight >= rows : stats.in_flight == 0, "the leaves in flight are counted, the collisions not");
+        // Withdrawn, the round leaves nothing behind, and the search runs as if it had not been.
+        pool.cancel();
+        stats = pool.stats(id);
+        require(pool.pending() == 0 && total(pool.visits(id)) == 0 && stats.in_flight == 0,
+                "a cancelled round takes its visits back");
+        const Driven driven = drive(pool, id, 2, evaluate, 200, 64);
+        require(driven.rounds > 0, "the search went on to its end");
+    }
+}
+
+/**
+ * exclude_inflight: a leaf awaiting evaluation is no visit worth 0. With a
+ * small c_puct, a root value well above 0 and a prior that prefers one
+ * action three times over, the second descent of a round goes elsewhere
+ * when the awaited leaf counts as a loss (off), and to the same action again
+ * when it only counts in the exploration term (on): a collision, which ends
+ * the round, or with collision_retries turns the descent to the next action
+ * after the collisions that take.
+ */
+void test_exclude_inflight_values_no_leaf_in_flight() {
+    const Game game = hand_position({4, 4, 0, 0, 0});
+    const auto codec = std::make_shared<FlatActionCodec>(4, MapType::base);
+    // One of the root's actions three times as likely as each of the others.
+    std::vector<std::uint8_t> legal(codec->size(), 0);
+    codec->mask(game, legal);
+    const auto preferred = static_cast<std::size_t>(std::find(legal.begin(), legal.end(), 1) - legal.begin());
+    const Evaluator peaked = [preferred](const Game& leaf, std::span<float> logits, std::span<float> values) {
+        hashed_evaluator(4)(leaf, logits, values);
+        std::fill(logits.begin(), logits.end(), 0.0F);
+        logits[preferred] = std::log(3.0F);
+    };
+    struct Second {
+        std::size_t rows;
+        std::uint64_t collisions;
+        std::vector<std::uint32_t> visits;
+    };
+    const auto second_round = [&](int retries, bool exclude) {
+        SearchConfig config;
+        config.simulations = 64;
+        config.max_pending = 2;
+        config.max_players = 4;
+        config.c_puct = 0.1;
+        config.collision_retries = retries;
+        config.exclude_inflight = exclude;
+        SearchPool pool(codec, std::make_shared<ToyEncoder>(), config);
+        const auto id = pool.add(game, 3);
+        std::vector<float> observations(2 * pool.observation_size());
+        std::vector<std::int64_t> ids(2);
+        require(pool.collect(observations, ids) == 1, "the root's own evaluation");
+        std::vector<float> logits(codec->size());
+        std::vector<float> values(4);
+        peaked(pool.pending_game(0), logits, values);
+        pool.apply(logits, values);
+        std::vector<float> priors = pool.root_priors(id);
+        std::sort(priors.begin(), priors.end(), std::greater<>());
+        require(priors[0] > 2.5F * priors[1] && priors[0] < 3.5F * priors[1] && priors[1] > 0.0F,
+                "the fixture's prior prefers one action three times over");
+        require(values[0] >= 0.1F, "the root's value is well above a loss");
+        const std::size_t rows = pool.collect(observations, ids);
+        const Second result{rows, pool.stats(id).collisions, pool.visits(id)};
+        pool.cancel();
+        return result;
+    };
+    const Second loss = second_round(0, false);
+    require(loss.rows == 2 && loss.collisions == 0, "off: the leaf in flight counts as a loss and the next descent goes elsewhere");
+    const Second kept = second_round(0, true);
+    require(kept.rows == 1 && kept.collisions == 1,
+            "on: the leaf in flight keeps the unvisited value, the preferred action is selected again and collides");
+    const Second retried = second_round(8, true);
+    require(retried.rows == 2 && retried.collisions >= 1 && retried.collisions <= 5,
+            "with retries the collisions' visits turn the descent to the second action");
+    require(total(retried.visits) == 2 && *std::max_element(retried.visits.begin(), retried.visits.end()) == 1,
+            "and are taken back: each of the two actions has its one leaf");
+    require(retried.visits == loss.visits, "the same two actions as with the loss");
+}
+
+/** Several searches on several threads: the collision options keep runs reproducible. */
+void test_collision_options_are_deterministic_across_threads() {
+    const auto codec = std::make_shared<FlatActionCodec>(2, MapType::base);
+    std::vector<Game> games;
+    for (const std::uint64_t seed : {5U, 6U, 7U, 8U, 9U, 10U}) {
+        games.push_back(play_random(2, seed, 150).game);
+    }
+    for (const bool exclude : {false, true}) {
+        std::vector<std::vector<std::uint32_t>> first;
+        // (A batch too small for every search's leaves changes the rounds, as it does without the options.)
+        for (const auto& [threads, batch] : std::vector<std::pair<int, std::size_t>>{{1, 512}, {4, 512}, {3, 512}}) {
+            SearchConfig config;
+            config.simulations = 192;
+            config.max_pending = 32;
+            config.max_players = 2;
+            config.dirichlet_alpha = 0.3;
+            config.forced_playouts = 2.0;
+            config.threads = threads;
+            config.collision_retries = 8;
+            config.exclude_inflight = exclude;
+            SearchPool pool(codec, std::make_shared<ToyEncoder>(), config);
+            std::vector<std::int64_t> ids;
+            for (std::size_t i = 0; i < games.size(); ++i) {
+                ids.push_back(pool.add(games[i], 20 + i));
+            }
+            run(pool, hashed_evaluator(2), batch);
+            std::vector<std::vector<std::uint32_t>> visits;
+            for (const auto id : ids) {
+                const SearchStats stats = pool.stats(id);
+                require(pool.done(id) && stats.simulations == 192 && total(pool.visits(id)) == 192 && stats.in_flight == 0,
+                        "every search runs exactly its budget and leaves nothing in flight");
+                visits.push_back(pool.visits(id));
+            }
+            if (first.empty()) {
+                first = visits;
+            }
+            require(visits == first, "threads change no search");
+        }
+    }
+}
+
+void test_collision_retries_refusals() {
+    const auto codec = std::make_shared<FlatActionCodec>(2, MapType::base);
+    SearchConfig config;
+    config.max_players = 2;
+    config.collision_retries = -1;
+    bool refused = false;
+    try {
+        SearchPool pool(codec, std::make_shared<ToyEncoder>(), config);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    require(refused, "negative collision_retries are refused");
+}
+
 int main() {
     try {
+        test_collision_retries_fill_the_rounds();
+        test_collision_retries_are_bounded();
+        test_exclude_inflight_values_no_leaf_in_flight();
+        test_collision_options_are_deterministic_across_threads();
+        test_collision_retries_refusals();
         test_eval_cache_table();
         test_eval_cache_changes_no_search();
         test_eval_cache_round_without_rows();

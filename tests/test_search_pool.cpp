@@ -1972,6 +1972,100 @@ void test_root_options_are_per_search() {
             "a Gumbel search takes both options switched off, and selects by the network's priors");
 }
 
+/**
+ * The root selection is a search's own setting too: a Gumbel search in a
+ * pool of PUCT searches is the search a Gumbel pool runs, beside PUCT
+ * searches that are what they were, and its tree re-roots as a PUCT
+ * search's under a visit cap.
+ */
+void test_root_selection_is_per_search() {
+    const Game game = hand_position({4, 4, 0, 0, 0});
+    const auto codec = std::make_shared<FlatActionCodec>(4, MapType::base);
+    SearchConfig base;
+    base.simulations = 200;
+    base.max_pending = 4;
+    base.max_players = 4;
+    base.gumbel_considered = 8;
+    SearchConfig shaped = base;  // a PUCT pool as self-play's: noise, a root temperature, forced playouts
+    shaped.dirichlet_alpha = 0.3;
+    shaped.root_policy_temperature = 1.5;
+    shaped.forced_playouts = 2.0;
+    SearchConfig halving_config = base;
+    halving_config.root = RootSelection::gumbel;
+    const auto result = [](SearchPool& pool, std::int64_t id) {
+        return std::tuple{pool.visits(id), pool.policy_target(id), pool.root_search_priors(id), pool.select(id),
+                          pool.stats(id).simulations};
+    };
+    SearchPool halving(codec, std::make_shared<ToyEncoder>(), halving_config);
+    const auto alone = halving.add(game, 7);
+    run(halving, hashed_evaluator(4));
+    SearchPool puct(codec, std::make_shared<ToyEncoder>(), shaped);
+    const auto plain = puct.add(game, 7);
+    run(puct, hashed_evaluator(4));
+    require(result(puct, plain) != result(halving, alone), "the two roots must differ for the test to say anything");
+
+    SearchPool mixed(codec, std::make_shared<ToyEncoder>(), shaped);
+    const SearchOptions gumbel{{}, {}, 0.0, 1.0, 0.0, RootSelection::gumbel};
+    const auto a = mixed.add(game, 7, gumbel);
+    const auto b = mixed.add(game, 7);
+    run(mixed, hashed_evaluator(4));
+    require(result(mixed, a) == result(halving, alone), "a Gumbel search in a PUCT pool must equal a Gumbel pool's");
+    require(result(mixed, b) == result(puct, plain), "the PUCT searches beside it are what they were");
+    // The pool's noise is not the Gumbel search's (no draw, no mixing), whatever alpha it is given.
+    const auto noised = mixed.add(game, 7, SearchOptions{{}, {}, 0.3, 1.0, 0.0, RootSelection::gumbel});
+    run(mixed, hashed_evaluator(4));
+    require(result(mixed, noised) == result(halving, alone), "a Gumbel root takes no Dirichlet noise");
+
+    const auto refused = [](const auto& attempt) {
+        try {
+            attempt();
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    require(refused([&] { mixed.add(game, 1, SearchOptions{{}, {}, {}, {}, {}, RootSelection::gumbel}); }) &&
+                refused([&] { mixed.add(game, 1, SearchOptions{{}, {}, {}, 1.0, {}, RootSelection::gumbel}); }) &&
+                refused([&] { mixed.add(game, 1, SearchOptions{{}, {}, {}, {}, 0.0, RootSelection::gumbel}); }) &&
+                mixed.size() == 3,
+            "a Gumbel search refuses the pool's root temperature and forced playouts");
+
+    // Re-rooted as a PUCT search: the carried visits count, the rest is PUCT's.
+    const std::size_t played = most_visited_build(mixed, a, *codec, game);
+    const auto before = mixed.visits(a);
+    require(played < codec->size() && before[played] > 0, "a building action was visited (Gumbel)");
+    require(refused([&] { mixed.reroot(a, played, SearchOptions{64, {}, {}, 1.0, 0.0, RootSelection::gumbel}); }) &&
+                mixed.visits(a) == before && mixed.done(a),
+            "no search re-roots to a Gumbel root under a visit cap, and the refusal leaves it as it was");
+    require(mixed.reroot(a, played, SearchOptions{1, {}, {}}), "a Gumbel search re-roots as a PUCT one");
+    {
+        const std::uint64_t carried = total(mixed.visits(a));
+        require(mixed.done(a) && carried > 0 && mixed.stats(a).simulations == 0,
+                "a root with its visits is done at once, whichever root searched them");
+        const auto visits = mixed.visits(a);
+        const auto target = mixed.policy_target(a);
+        for (std::size_t i = 0; i < visits.size(); ++i) {
+            require(std::abs(target[i] - static_cast<float>(static_cast<double>(visits[i]) / static_cast<double>(carried))) < 1e-6F,
+                    "a re-rooted Gumbel search's target is a PUCT root's: its visits");
+        }
+        require(mixed.root_search_priors(a) != mixed.root_priors(a),
+                "the new root has the pool's root temperature and noise, as any PUCT root");
+        // The same subtree in a Gumbel pool, re-rooted with the PUCT settings spelled out.
+        const SearchOptions as_puct{static_cast<int>(carried) + 96, 4, 0.0, 1.0, 0.0, RootSelection::puct};
+        require(halving.reroot(alone, played, as_puct), "a Gumbel pool's search re-roots to a PUCT root by its options");
+        SearchPool twin(codec, std::make_shared<ToyEncoder>(), shaped);
+        const auto c = twin.add(game, 7, gumbel);
+        run(twin, hashed_evaluator(4));
+        require(twin.reroot(c, played, as_puct), "and so does a PUCT pool's Gumbel search");
+        run(halving, hashed_evaluator(4));
+        run(twin, hashed_evaluator(4));
+        require(total(twin.visits(c)) == carried + 96 && twin.stats(c).simulations == 96,
+                "the re-rooted search tops its root up to the cap");
+        require(twin.visits(c) == halving.visits(alone) && twin.select(c) == halving.select(alone),
+                "the re-rooted searches agree across pools");
+    }
+}
+
 /** Everything a finished search reports, bit for bit (q is NaN where unvisited). */
 std::vector<std::uint64_t> report(SearchPool& pool, std::int64_t id) {
     std::vector<std::uint64_t> out{static_cast<std::uint64_t>(id), pool.done(id) ? 1U : 0U};
@@ -3810,6 +3904,7 @@ int main() {
         test_root_temperature_reshapes_the_priors_in_use();
         test_forced_playouts_select_the_visited_action_furthest_below();
         test_root_options_are_per_search();
+        test_root_selection_is_per_search();
         test_search_options_are_per_search();
         test_reroot_counts_the_carried_visits();
         test_reroot_noise_is_per_search();

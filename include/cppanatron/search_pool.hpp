@@ -180,8 +180,8 @@ struct SearchConfig {
 /**
  * One search's own settings in place of the pool's, for add and reroot: an
  * unset field takes its SearchConfig value. They let searches of different
- * budgets share a pool (and a tree its consecutive searches), e.g. the full
- * and fast searches of playout cap randomization.
+ * budgets and roots share a pool (and a tree its consecutive searches), e.g.
+ * the full and fast searches of playout cap randomization.
  */
 struct SearchOptions {
     /** SearchConfig::simulations (reroot: the root visit cap). */
@@ -194,6 +194,14 @@ struct SearchOptions {
     std::optional<double> root_policy_temperature;
     /** SearchConfig::forced_playouts (PUCT roots; 0: none). */
     std::optional<double> forced_playouts;
+    /**
+     * SearchConfig::root: how this search chooses its root actions, so a
+     * pool of PUCT searches can run some of them with a Gumbel root (which
+     * takes no Dirichlet noise, root temperature or forced playouts: the
+     * last two must then be off, here or in the pool's config) and re-root
+     * such a search's tree as a PUCT one afterwards (reroot).
+     */
+    std::optional<RootSelection> root;
 };
 
 struct SearchStats {
@@ -300,8 +308,8 @@ public:
         bool ignore_tracker = false, std::optional<TrackerMode> deal = std::nullopt);
     /**
      * add with the search's own budget, leaves per round, root noise, root
-     * temperature and forced playouts (SearchOptions), which it keeps until
-     * a reroot gives it others.
+     * temperature, forced playouts and root selection (SearchOptions), which
+     * it keeps until a reroot gives it others.
      */
     std::int64_t add(
         const Game& game, std::uint64_t seed, const SearchOptions& options,
@@ -435,8 +443,13 @@ public:
      * fields: the pool's), so consecutive searches of one tree can differ
      * in budget, leaves per round, noise, root temperature and forced
      * playouts. Refuses what advance refuses, leaving the search and its
-     * settings as they were. PUCT roots only (std::invalid_argument on a
-     * Gumbel root: Sequential Halving plans its visits from an empty root).
+     * settings as they were. The search it starts has a PUCT root
+     * (std::invalid_argument when `options`, else the pool's config, give it
+     * a Gumbel one: Sequential Halving plans its visits from an empty
+     * root). The search before it may have had a Gumbel root: below a root
+     * action every search selects by PUCT, so the subtree and its visits are
+     * what a PUCT root's would be, and the new root's priors are the
+     * network's.
      */
     bool reroot(std::int64_t id, std::size_t action_index, const SearchOptions& options = {});
     /**

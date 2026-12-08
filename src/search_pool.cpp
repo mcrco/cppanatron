@@ -475,6 +475,7 @@ struct Search {
     double dirichlet_alpha{};
     double root_policy_temperature{};
     double forced_playouts{};
+    RootSelection root{RootSelection::puct};
     /**
      * Each world's root priors as they were before the root temperature and
      * the Dirichlet noise changed the edges; empty while the edges are as
@@ -665,7 +666,7 @@ struct SearchPool::Impl {
         if (!std::isfinite(config.fpu_value) || !std::isfinite(config.fpu_reduction)) {
             throw std::invalid_argument("first-play urgency settings must be finite");
         }
-        check_root(config.root_policy_temperature, config.forced_playouts);
+        check_root(config.root_policy_temperature, config.forced_playouts, config.root);
         if (config.collision_retries < 0) {
             throw std::invalid_argument("collision_retries must be non-negative");
         }
@@ -679,14 +680,14 @@ struct SearchPool::Impl {
     }
 
     /** Refuse a root temperature or forced playouts no root can run with, and either at a Gumbel root. */
-    void check_root(double temperature, double forced) const {
+    void check_root(double temperature, double forced, RootSelection root) const {
         if (!std::isfinite(temperature) || temperature <= 0.0) {
             throw std::invalid_argument("root policy temperature must be finite and positive");
         }
         if (!std::isfinite(forced) || forced < 0.0) {
             throw std::invalid_argument("forced playouts must be finite and non-negative");
         }
-        if (config.root != RootSelection::puct && (temperature != 1.0 || forced != 0.0)) {
+        if (root != RootSelection::puct && (temperature != 1.0 || forced != 0.0)) {
             throw std::invalid_argument(
                 "root policy temperature and forced playouts shape a PUCT root's selection; "
                 "Sequential Halving plans a Gumbel root's visits itself");
@@ -704,7 +705,7 @@ struct SearchPool::Impl {
         }
         check_root(
             options.root_policy_temperature.value_or(config.root_policy_temperature),
-            options.forced_playouts.value_or(config.forced_playouts));
+            options.forced_playouts.value_or(config.forced_playouts), options.root.value_or(config.root));
     }
 
     /** Give a search its settings: the options, else the pool's. */
@@ -715,6 +716,7 @@ struct SearchPool::Impl {
         search.root_policy_temperature =
             options.root_policy_temperature.value_or(config.root_policy_temperature);
         search.forced_playouts = options.forced_playouts.value_or(config.forced_playouts);
+        search.root = options.root.value_or(config.root);
     }
 
     std::shared_ptr<const ActionCodec> codec;
@@ -1394,9 +1396,9 @@ struct SearchPool::Impl {
         // temperature, then the Dirichlet noise mixed in. The edges here are
         // the network's (a re-rooted root's too: the root before it had the
         // changed ones), so neither carries over from an earlier search.
-        const bool noisy = config.root == RootSelection::puct && search.dirichlet_alpha > 0.0 &&
+        const bool noisy = search.root == RootSelection::puct && search.dirichlet_alpha > 0.0 &&
             config.dirichlet_fraction > 0.0;
-        const bool tempered = config.root == RootSelection::puct && search.root_policy_temperature != 1.0;
+        const bool tempered = search.root == RootSelection::puct && search.root_policy_temperature != 1.0;
         if (noisy || tempered) {
             std::vector<double> noise(noisy ? count : 0);
             for (double& value : noise) {
@@ -1437,7 +1439,7 @@ struct SearchPool::Impl {
                 }
             }
         }
-        if (config.root != RootSelection::gumbel) {
+        if (search.root != RootSelection::gumbel) {
             search.gumbel.reset();
             return;
         }
@@ -2086,7 +2088,8 @@ struct SearchPool::Impl {
      */
     bool advance(Search& search, std::size_t action, const SearchOptions* options = nullptr) {
         if (options != nullptr) {
-            if (config.root != RootSelection::puct) {
+            // The root it re-roots to: the search before may have had either.
+            if (options->root.value_or(config.root) != RootSelection::puct) {
                 throw std::invalid_argument(
                     "reroot counts the root's visits towards a PUCT search's budget; Sequential "
                     "Halving plans its visits from an empty root (use advance)");

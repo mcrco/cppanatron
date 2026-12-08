@@ -358,18 +358,20 @@ void bind_search_pool(nb::module_& module) {
             [](SearchPool& pool, const Game& game, std::uint64_t seed, const HandTracker* tracker,
                bool ignore_tracker, std::optional<TrackerMode> deal, std::optional<int> simulations,
                std::optional<int> max_pending, std::optional<double> dirichlet_alpha,
-               std::optional<double> root_policy_temperature, std::optional<double> forced_playouts) {
+               std::optional<double> root_policy_temperature, std::optional<double> forced_playouts,
+               std::optional<RootSelection> root) {
                 return pool.add(
                     game, seed,
                     SearchOptions{
-                        simulations, max_pending, dirichlet_alpha, root_policy_temperature, forced_playouts},
+                        simulations, max_pending, dirichlet_alpha, root_policy_temperature, forced_playouts,
+                        root},
                     tracker, ignore_tracker, deal);
             },
             nb::arg("game"), nb::arg("seed") = 0, nb::arg("tracker") = nb::none(), nb::kw_only(),
             nb::arg("ignore_tracker") = false, nb::arg("deal") = nb::none(),
             nb::arg("simulations") = nb::none(), nb::arg("max_pending") = nb::none(),
             nb::arg("dirichlet_alpha") = nb::none(), nb::arg("root_policy_temperature") = nb::none(),
-            nb::arg("forced_playouts") = nb::none(),
+            nb::arg("forced_playouts") = nb::none(), nb::arg("root") = nb::none(),
             "Start a search for ``game``'s player to move; returns its id. With\n"
             "determinizations the root worlds are sampled from ``tracker``, which\n"
             "must follow that player, and the root offers exactly ``game``'s legal\n"
@@ -383,8 +385,9 @@ void bind_search_pool(nb::module_& module) {
             "deals ``likely_worlds`` lists, whatever the seed (ValueError when the\n"
             "position has too many to list).\n"
             "``simulations``, ``max_pending``, ``dirichlet_alpha``,\n"
-            "``root_policy_temperature`` and ``forced_playouts`` are this search's own\n"
-            "in place of the pool's config (None: the config's).")
+            "``root_policy_temperature``, ``forced_playouts`` and ``root`` (a\n"
+            "RootSelection) are this search's own in place of the pool's config (None:\n"
+            "the config's). A Gumbel root takes no root temperature or forced playouts.")
         .def(
             "collect",
             [](SearchPool& pool, OutputMatrix<float> observations, OutputVector<std::int64_t> ids) {
@@ -516,22 +519,27 @@ void bind_search_pool(nb::module_& module) {
             "reroot",
             [](SearchPool& pool, std::int64_t id, std::size_t action_index, std::optional<int> simulations,
                std::optional<int> max_pending, std::optional<double> dirichlet_alpha,
-               std::optional<double> root_policy_temperature, std::optional<double> forced_playouts) {
+               std::optional<double> root_policy_temperature, std::optional<double> forced_playouts,
+               std::optional<RootSelection> root) {
                 return pool.reroot(
                     id, action_index,
                     SearchOptions{
-                        simulations, max_pending, dirichlet_alpha, root_policy_temperature, forced_playouts});
+                        simulations, max_pending, dirichlet_alpha, root_policy_temperature, forced_playouts,
+                        root});
             },
             nb::arg("id"), nb::arg("action_index"), nb::kw_only(), nb::arg("simulations") = nb::none(),
             nb::arg("max_pending") = nb::none(), nb::arg("dirichlet_alpha") = nb::none(),
             nb::arg("root_policy_temperature") = nb::none(), nb::arg("forced_playouts") = nb::none(),
+            nb::arg("root") = nb::none(),
             "``advance`` under a visit cap: the visits the new root already has\n"
             "(``visits(id).sum()``) count towards ``simulations``, so the search only\n"
             "tops the root up to them and is done at once when it has as many or more.\n"
             "The settings (``add``'s) are the search's own from here on (None: the\n"
             "pool's config), and the new root starts from the network's priors: its\n"
             "root temperature is applied to them and a root with noise draws fresh\n"
-            "Dirichlet noise. False where ``advance`` is; ValueError on a Gumbel root.")
+            "Dirichlet noise. False where ``advance`` is. The search it starts has a\n"
+            "PUCT root: ValueError when ``root`` (None: the config's) is Gumbel. The\n"
+            "search before it may have had a Gumbel root (``add(root=...)``).")
         .def("remove", &SearchPool::remove, nb::arg("id"))
         .def("stats", &SearchPool::stats, nb::arg("id"));
 }

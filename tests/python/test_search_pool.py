@@ -1097,3 +1097,52 @@ def test_search_pool_with_an_eval_cache(entries):
     pool.cancel()
     pool.cache = None
     assert pool.cache is None and run_rows(pool, 0.9) > 0 and pool.done(sid)
+
+
+def test_root_selection_per_search():
+    """add's ``root`` beats the pool's config: a Gumbel search in a PUCT pool is a Gumbel
+    pool's, beside PUCT searches that are what they were, and reroot starts a PUCT search in
+    its tree (never a Gumbel one)."""
+    game, trackers = random_game(2, 8, 60)
+    codec = cpp.FlatActionCodec(2, cpp.MapType.BASE)
+    encoder = cpp.FlatObservationEncoder(2, observation_layout())
+    base = dict(simulations=120, max_pending=4, max_players=2, gumbel_considered=8)
+    shaped = dict(dirichlet_alpha=0.3, root_policy_temperature=1.5, forced_playouts=2.0)
+    off = dict(root_policy_temperature=1.0, forced_playouts=0.0)
+
+    def result(pool, search):
+        return np.concatenate([pool.visits(search), pool.policy_target(search), [pool.select(search)]])
+
+    halving = cpp.SearchPool(codec, encoder, cpp.SearchConfig(**base, root=cpp.RootSelection.GUMBEL))
+    alone = halving.add(game, 4)
+    run_hashed(halving, 2)
+    puct = cpp.SearchPool(codec, encoder, cpp.SearchConfig(**base, **shaped))
+    plain = puct.add(game, 4)
+    run_hashed(puct, 2)
+    assert not np.array_equal(result(puct, plain), result(halving, alone))
+
+    pool = cpp.SearchPool(codec, encoder, cpp.SearchConfig(**base, **shaped))
+    own = pool.add(game, 4, root=cpp.RootSelection.GUMBEL, dirichlet_alpha=0.0, **off)
+    pools = pool.add(game, 4)
+    run_hashed(pool, 2)
+    np.testing.assert_array_equal(result(pool, own), result(halving, alone))
+    np.testing.assert_array_equal(result(pool, pools), result(puct, plain))
+    with pytest.raises(ValueError):  # the pool's root temperature and forced playouts are not a Gumbel root's
+        pool.add(game, 4, root=cpp.RootSelection.GUMBEL)
+    assert len(pool) == 2
+
+    visits = pool.visits(own)
+    rerooted = False
+    for chosen in np.argsort(-visits.astype(np.int64)):
+        if not visits[chosen]:
+            break
+        with pytest.raises(ValueError):
+            pool.reroot(own, int(chosen), simulations=64, root=cpp.RootSelection.GUMBEL, **off)
+        np.testing.assert_array_equal(pool.visits(own), visits)
+        if pool.reroot(own, int(chosen), simulations=1):  # a deterministic action: the tree is kept
+            rerooted = True
+            carried = int(pool.visits(own).sum())
+            assert pool.done(own) and carried >= 1 and pool.stats(own).simulations == 0
+            np.testing.assert_allclose(pool.policy_target(own), pool.visits(own) / carried, rtol=1e-6)
+            break
+    assert rerooted

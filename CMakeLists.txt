@@ -23,6 +23,7 @@ add_library(cppanatron
     src/tracker.cpp
     src/flat_codec.cpp
     src/search_pool.cpp
+    src/turn_search.cpp
     src/eval_cache.cpp
 )
 add_library(cppanatron::cppanatron ALIAS cppanatron)
@@ -61,6 +62,10 @@ if(CPPANATRON_BUILD_TESTS)
     add_executable(cppanatron_search_pool_tests tests/test_search_pool.cpp)
     target_link_libraries(cppanatron_search_pool_tests PRIVATE cppanatron::cppanatron)
     add_test(NAME cppanatron_search_pool_tests COMMAND cppanatron_search_pool_tests)
+
+    add_executable(cppanatron_turn_search_tests tests/test_turn_search.cpp)
+    target_link_libraries(cppanatron_turn_search_tests PRIVATE cppanatron::cppanatron)
+    add_test(NAME cppanatron_turn_search_tests COMMAND cppanatron_turn_search_tests)
 
     add_executable(cppanatron_dice_tests tests/test_dice.cpp)
     target_link_libraries(cppanatron_dice_tests PRIVATE cppanatron::cppanatron)
@@ -108,6 +113,7 @@ if(CPPANATRON_BUILD_PYTHON)
         src/python/search.cpp
         src/python/tracker.cpp
         src/python/search_pool.cpp
+        src/python/turn_search.cpp
     )
     target_link_libraries(_core PRIVATE cppanatron::cppanatron)
 

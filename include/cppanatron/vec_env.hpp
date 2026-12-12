@@ -11,6 +11,7 @@
 
 #include "cppanatron/game.hpp"
 #include "cppanatron/graph_encoder.hpp"
+#include "cppanatron/mcts.hpp"
 #include "cppanatron/tracker.hpp"
 #include "cppanatron/value_player.hpp"
 
@@ -92,6 +93,73 @@ struct VecEnvConfig {
      * played do not depend on num_envs, threads or finishing order.
      */
     bool auto_reset{true};
+    /**
+     * Record every chance event a step plays, with all of its outcomes
+     * encoded (ChanceRows), for a luck baseline: the caller values every
+     * outcome and subtracts (the value of the outcome that happened) minus
+     * (the odds-weighted mean over all outcomes) from its returns. Off by
+     * default: nothing is recorded and a step costs what it did.
+     */
+    bool chance_outcomes{false};
+    /**
+     * The share of chance events recorded, in (0, 1]; below 1 each event is
+     * kept or left out by a hash of its game's seed and its number among the
+     * game's chance actions, which does not depend on its outcome, so the
+     * luck of the recorded events alone is still a mean-zero correction (it
+     * removes that share of the chance noise at that share of the cost).
+     */
+    double chance_fraction{1.0};
+};
+
+/** The kind of a recorded chance event (ChanceRows::event_kind). */
+enum class ChanceKind : std::uint8_t {
+    /** A dice roll: one outcome per total the dice can give. */
+    roll,
+    /** A development card bought: one outcome per kind of card left in the deck. */
+    development_card,
+    /** A robber move with a victim: one outcome per resource the victim holds. */
+    steal,
+};
+
+/**
+ * The chance events of the last step() (with VecEnvConfig::chance_outcomes),
+ * as views that stay valid until the next step, reset or start_games.
+ *
+ * An event is a chance action (ChanceKind) played between the learner
+ * decision the step applied and the next one: the learner's own action when
+ * it is one (a card bought, a steal) and every forced or bot move after it,
+ * whoever plays it. Events of a game the step finished are kept up to its
+ * end; events of the game an auto-reset then starts (before its first
+ * learner decision) are not, since no return of the finished game or value
+ * of the new game's start spans them. reset and start_games record none.
+ *
+ * Every event has one row per distinct outcome, with the engine's exact odds
+ * (action_outcomes: the balanced dice's own, the deck's cards, the victim's
+ * hand). Outcomes that leave the same position (every seat's state, the
+ * prompt and the seat to move: e.g. two totals that pay nobody) are one row
+ * with their odds added, unless rows carry the dice state, which tells them
+ * apart. An event whose outcomes are all one position is not recorded (its
+ * luck is zero).
+ *
+ * A row's observation is the position right after its outcome, encoded as a
+ * training row (the VecEnv's row encoder) for the seat to move there
+ * (`observer`), with that seat's legal actions in the mask, whatever kind of
+ * seat it is and even when it has a single legal action. A row whose outcome
+ * ends the game has `winner` >= 0, `observer` -1 and a zero observation: its
+ * value is the result.
+ */
+struct ChanceRows {
+    std::size_t rows{};
+    std::size_t events{};
+    const float* observations{};      // [rows, observation_size()]
+    const double* probability{};      // [rows] sums to 1 over an event's rows
+    const std::int32_t* event{};      // [rows] index into the event arrays, ascending
+    const std::uint8_t* actual{};     // [rows] 1 for the outcome that happened (one per event)
+    const std::int32_t* observer{};   // [rows] the seat the row is encoded for, -1 if the game ended
+    const std::int32_t* winner{};     // [rows] the winning seat if the outcome ends the game, else -1
+    const std::int32_t* event_env{};  // [events] ascending; an env's events in the order played
+    const std::uint8_t* event_kind{}; // [events] ChanceKind
+    const std::int32_t* event_seat{}; // [events] the seat that played the chance action
 };
 
 /** An exact game for VecEnv::start_games (schedule mode). */
@@ -319,6 +387,17 @@ public:
     [[nodiscard]] const GameOutcome& last_outcome(int env_index) const;
     [[nodiscard]] int scenario_index(int env_index) const;
     [[nodiscard]] const std::vector<SeatKind>& seat_kinds(int env_index) const;
+    /**
+     * The last step's chance events (VecEnvConfig::chance_outcomes); throws
+     * std::logic_error when the VecEnv records none.
+     */
+    [[nodiscard]] const ChanceRows& chance_rows() const;
+    /**
+     * Thread-seconds spent recording chance events since the VecEnv was built
+     * (enumerating, matching and encoding outcomes, summed over the env
+     * threads) and gathering them (the calling thread's wall time).
+     */
+    [[nodiscard]] double chance_seconds() const noexcept;
     /** Seeds of an env's current (or last) game: dice, cards and steals, and bots. */
     [[nodiscard]] std::uint64_t game_seed(int env_index) const;
     [[nodiscard]] std::uint64_t bot_seed(int env_index) const;
@@ -335,6 +414,9 @@ private:
     void start_game(Env& env);
     void play(Env& env, Action action);
     void count_awards(Env& env);
+    void record_chance(Env& env, const Action& action, std::vector<ChanceOutcome>& outcomes);
+    void clear_chance(Env& env, bool open);
+    void gather_chance();
     void observe_options(Env& env);
     void begin_game(
         Env& env, int scenario, std::shared_ptr<const CatanMap> map, std::uint64_t game_seed,
@@ -356,6 +438,21 @@ private:
     bool seeded_{false};
     /** Every env holds a game waiting for a learner: set by reset, cleared by failures. */
     bool ready_{false};
+    /** chance_outcomes: the last step's events gathered from the envs, and their views. */
+    struct ChanceStore {
+        std::vector<float> observations;
+        std::vector<double> probability;
+        std::vector<std::int32_t> event;
+        std::vector<std::uint8_t> actual;
+        std::vector<std::int32_t> observer;
+        std::vector<std::int32_t> winner;
+        std::vector<std::int32_t> event_env;
+        std::vector<std::uint8_t> event_kind;
+        std::vector<std::int32_t> event_seat;
+    };
+    ChanceStore chance_;
+    ChanceRows chance_rows_{};
+    double chance_gather_seconds_{};
 };
 
 }  // namespace cppanatron

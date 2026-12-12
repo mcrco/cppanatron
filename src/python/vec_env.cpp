@@ -235,7 +235,7 @@ void bind_vec_env(nb::module_& module) {
                std::optional<EncoderDims> dims, InfoLevel level, std::uint64_t seed,
                int num_threads, float vp_reward, bool encode_waiting, bool auto_reset,
                std::optional<InfoLevel> critic_level, bool trackers, TrackerMode tracker_mode,
-               bool dice_state) {
+               bool dice_state, bool chance_outcomes, double chance_fraction) {
                 VecEnvConfig config;
                 if (!dims.has_value()) {
                     std::vector<std::shared_ptr<const CatanMap>> maps;
@@ -261,6 +261,8 @@ void bind_vec_env(nb::module_& module) {
                 config.auto_reset = auto_reset;
                 config.critic_level = critic_level;
                 config.dice_state = dice_state;
+                config.chance_outcomes = chance_outcomes;
+                config.chance_fraction = chance_fraction;
                 config.trackers = trackers;
                 config.tracker_mode = tracker_mode;
                 new (self) PyVecEnv(std::move(config));
@@ -271,6 +273,7 @@ void bind_vec_env(nb::module_& module) {
             nb::arg("encode_waiting") = false, nb::arg("auto_reset") = true,
             nb::arg("critic_level") = nb::none(), nb::arg("trackers") = false,
             nb::arg("tracker_mode") = TrackerMode::pool, nb::arg("dice_state") = false,
+            nb::arg("chance_outcomes") = false, nb::arg("chance_fraction") = 1.0,
             "``dims`` defaults to the smallest covering every scenario's maps and\n"
             "players. ``vp_reward`` > 0 adds that much per victory point to win\n"
             "gained as shaping. ``encode_waiting`` also encodes learner rows that\n"
@@ -288,7 +291,11 @@ void bind_vec_env(nb::module_& module) {
             "``tracker_mode`` is theirs (``TrackerMode.EXACT`` keeps the posterior\n"
             "over hidden steals; an exact tracker can still deal the pool).\n\n"
             "``dice_state=True`` adds the dice state to every row's global block and\n"
-            "tiles (GraphEncoder's ``dice_state``).")
+            "tiles (GraphEncoder's ``dice_state``).\n\n"
+            "``chance_outcomes=True`` records every chance event a step plays with all\n"
+            "of its outcomes encoded, for a luck baseline (``chance_rows()``);\n"
+            "``chance_fraction`` in (0, 1] records that share of the events, chosen by\n"
+            "a hash of the game's seed and the event's number (not of its outcome).")
         .def_prop_ro("num_envs", [](const PyVecEnv& self) { return self.env.num_envs(); })
         .def_prop_ro("max_players", [](const PyVecEnv& self) { return self.env.max_players(); })
         .def_prop_ro("num_rows", [](const PyVecEnv& self) { return self.env.num_rows(); })
@@ -421,6 +428,61 @@ void bind_vec_env(nb::module_& module) {
             "constructor's, on the first reset) reseeds every env, so equal seeds\n"
             "replay equal runs; ``seed=None`` later continues the streams and starts\n"
             "new games (Gymnasium semantics).")
+        .def_prop_ro(
+            "chance_outcomes",
+            [](const PyVecEnv& self) { return self.env.config().chance_outcomes; })
+        .def_prop_ro(
+            "chance_fraction",
+            [](const PyVecEnv& self) { return self.env.config().chance_fraction; })
+        .def(
+            "chance_rows",
+            [](nb::handle self) {
+                const PyVecEnv& env = nb::cast<const PyVecEnv&>(self);
+                const ChanceRows& rows = env.env.chance_rows();
+                const std::size_t stride = env.env.observation_size();
+                nb::dict result;
+                // Views into the VecEnv's own storage, kept alive by it.
+                result["observations"] = nb::ndarray<nb::numpy, const float, nb::ndim<2>>(
+                    rows.observations, {rows.rows, stride}, self);
+                result["probability"] = nb::ndarray<nb::numpy, const double, nb::ndim<1>>(
+                    rows.probability, {rows.rows}, self);
+                result["event"] = nb::ndarray<nb::numpy, const std::int32_t, nb::ndim<1>>(
+                    rows.event, {rows.rows}, self);
+                result["actual"] = nb::ndarray<nb::numpy, const std::uint8_t, nb::ndim<1>>(
+                    rows.actual, {rows.rows}, self);
+                result["observer"] = nb::ndarray<nb::numpy, const std::int32_t, nb::ndim<1>>(
+                    rows.observer, {rows.rows}, self);
+                result["winner"] = nb::ndarray<nb::numpy, const std::int32_t, nb::ndim<1>>(
+                    rows.winner, {rows.rows}, self);
+                result["event_env"] = nb::ndarray<nb::numpy, const std::int32_t, nb::ndim<1>>(
+                    rows.event_env, {rows.events}, self);
+                result["event_kind"] = nb::ndarray<nb::numpy, const std::uint8_t, nb::ndim<1>>(
+                    rows.event_kind, {rows.events}, self);
+                result["event_seat"] = nb::ndarray<nb::numpy, const std::int32_t, nb::ndim<1>>(
+                    rows.event_seat, {rows.events}, self);
+                return result;
+            },
+            "The chance events of the last ``step()`` (``chance_outcomes=True``; else\n"
+            "``RuntimeError``), as read-only views that the next ``step``, ``reset`` or\n"
+            "``start_games`` overwrites (copy what must outlive it).\n\n"
+            "An event is a dice roll (kind 0), a development card bought (1) or a\n"
+            "robber steal (2) played between the learner decision the step applied and\n"
+            "the next one, by any seat, the learner's own action included. Events of a\n"
+            "game the step finished are kept up to its end; those of the game that\n"
+            "starts in the same step are not. Per event: ``event_env`` (ascending),\n"
+            "``event_kind``, ``event_seat`` (who played it).\n\n"
+            "Every event has one row per distinct outcome: ``event`` (its index),\n"
+            "``probability`` (the engine's exact odds, float64, summing to 1 over the\n"
+            "event; outcomes that leave the same position are one row with their odds\n"
+            "added, and an event with a single distinct outcome is left out),\n"
+            "``actual`` (1 for the outcome that happened), ``observations`` (float32\n"
+            "[rows, observation_size]: the position right after the outcome encoded\n"
+            "like a training row for the seat to move there, ``observer``), and\n"
+            "``winner`` (the winning seat when the outcome ends the game, else -1; such\n"
+            "a row has observer -1 and a zero observation).")
+        .def_prop_ro(
+            "chance_seconds", [](const PyVecEnv& self) { return self.env.chance_seconds(); },
+            "Thread-seconds spent recording and gathering chance events so far.")
         .def(
             "step",
             [](PyVecEnv& self) {

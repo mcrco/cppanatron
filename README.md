@@ -117,6 +117,24 @@ limit pays nothing and is flagged both terminal and truncated, since PufferLib
 learns from terminals only) and is replaced in the same step. `pop_stats()` returns
 episode aggregates. `tools/bench_vec_env.py` measures throughput.
 
+`cpp.VecEnv(..., chance_outcomes=True)` also records every chance event a
+step plays (a dice roll, a development card bought, a robber steal with a
+victim; the learner's own action and every forced or bot move after it) for a
+luck baseline. `chance_rows()` returns the last step's events as read-only
+NumPy views (valid until the next step): one row per distinct outcome with
+the engine's exact odds (`probability`, summing to 1 per `event`; outcomes
+that leave the same position are one row), `actual` flagging the outcome that
+happened, `observations` holding the position right after the outcome encoded
+like a training row for the seat to move there (`observer`), and `winner`
+set for an outcome that ends the game; per event `event_env`, `event_kind`
+(0 roll, 1 card, 2 steal) and `event_seat`. The game still draws its outcome
+from its own random stream, so recording changes no game. Events of a game
+the step finishes are kept; those of the game that starts in the same step
+are not. `chance_fraction` in (0, 1] records that share of the events, chosen
+by a hash of the game's seed and the event's number, not by its outcome.
+Recording costs about 9 µs per outcome row on one thread (a game copy, the
+replayed action and the encoding).
+
 For evaluation, `cpp.VecEnv(..., auto_reset=False)` is schedule mode: envs
 sit idle until `start_games([{"env": e, "map": ..., "game_seed": ...,
 "seats": ["learner", "F", ...], "bot_seed": ..., "lineup_slots": [...]}])`

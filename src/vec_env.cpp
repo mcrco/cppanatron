@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <iterator>
@@ -140,9 +142,56 @@ void validate(const VecEnvConfig& config) {
             }
         }
     }
+    if (!(config.chance_fraction > 0.0) || config.chance_fraction > 1.0) {
+        throw std::invalid_argument("chance_fraction must be in (0, 1]");
+    }
     if (!(total_weight > 0.0)) {
         throw std::invalid_argument("scenario weights must not all be zero");
     }
+}
+
+/** Whether playing `action` draws from the game's chance (ChanceKind). */
+bool is_chance(const Action& action) {
+    if (action.type == ActionType::roll || action.type == ActionType::buy_development_card) {
+        return true;
+    }
+    if (action.type == ActionType::move_robber) {
+        const auto* move = std::get_if<RobberMove>(&action.value);
+        return move != nullptr && move->victim.has_value();
+    }
+    return false;
+}
+
+/**
+ * Whether two games reached from one position by one chance action encode
+ * to the same rows: every seat's state, the prompt and the seat to move
+ * (the bank follows from the hands; the board and the development deck's
+ * size do not depend on the outcome). With `dice`, rows carry the dice
+ * state, so the balanced dice must also agree in everything that decides
+ * future totals (the cards per total, not which card of a total is gone).
+ */
+bool same_position(const Game& a, const Game& b, bool dice) {
+    if (a.current_player_index() != b.current_player_index() ||
+        a.current_prompt() != b.current_prompt() || a.players().size() != b.players().size()) {
+        return false;
+    }
+    for (std::size_t seat = 0; seat < a.players().size(); ++seat) {
+        if (!(a.players()[seat] == b.players()[seat])) {
+            return false;
+        }
+    }
+    if (!dice) {
+        return true;
+    }
+    const BalancedDice& x = a.balanced_dice();
+    const BalancedDice& y = b.balanced_dice();
+    return x.counts() == y.counts() && x.recent == y.recent &&
+           x.recent_count == y.recent_count && x.sevens == y.sevens &&
+           x.streak_player == y.streak_player && x.streak_count == y.streak_count;
+}
+
+double seconds_since(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
 }  // namespace
@@ -223,6 +272,28 @@ struct VecEnv::Env {
      * buffers.actions entry (domestic trades, which the space does not index).
      */
     std::optional<Action> override;
+    /**
+     * chance_outcomes: the chance events of this env's last step (ChanceRows,
+     * with events numbered within the env), and whether moves are being
+     * recorded: from the step's start until the game it began in ends.
+     */
+    struct Chance {
+        bool open{false};
+        std::vector<float> observations;
+        std::vector<double> probability;
+        std::vector<std::int32_t> event;
+        std::vector<std::uint8_t> actual;
+        std::vector<std::int32_t> observer;
+        std::vector<std::int32_t> winner;
+        std::vector<std::uint8_t> kinds;
+        std::vector<std::int32_t> seats;
+        std::size_t row_offset{};
+        std::size_t event_offset{};
+        double seconds{};
+        /** Chance actions played in the current game so far (chance_fraction's event number). */
+        std::uint64_t played{};
+    };
+    Chance chance;
 };
 
 /**
@@ -401,6 +472,9 @@ void VecEnv::reset(std::optional<std::uint64_t> seed) {
     }
     ready_ = false;
     for_each_env(&VecEnv::start_env);
+    if (config_.chance_outcomes) {
+        gather_chance();
+    }
     ready_ = true;
 }
 
@@ -419,6 +493,9 @@ void VecEnv::step() {
     }
     try {
         for_each_env(&VecEnv::step_env);
+        if (config_.chance_outcomes) {
+            gather_chance();
+        }
     } catch (...) {
         ready_ = false;
         throw;
@@ -489,6 +566,7 @@ void VecEnv::begin_game(
     env.army_changes = 0;
     env.road_changes = 0;
     env.development_deck = env.game->development_cards_remaining();
+    env.chance.played = 0;
     env.trackers.clear();
     if (config_.trackers) {
         for (std::size_t seat = 0; seat < env.seats.size(); ++seat) {
@@ -504,19 +582,210 @@ void VecEnv::begin_game(
 // By value: the action may live in the game's playable actions, which
 // executing it replaces.
 void VecEnv::play(Env& env, const Action action) {
+    // chance_outcomes: every outcome the action could have, enumerated from
+    // the position before it; the game then plays it from its own random
+    // stream as always, and record_chance finds which outcome that was.
+    bool chance = config_.chance_outcomes && is_chance(action);
+    if (chance) {
+        const std::uint64_t number = env.chance.played++;
+        // chance_fraction: a hash of the game's seed and the event's number, not of its outcome.
+        const bool kept =
+            config_.chance_fraction >= 1.0 ||
+            static_cast<double>(mix(mix(env.game_seed) ^ number ^ 0x6c75636bULL) >> 11U) * 0x1.0p-53 <
+                config_.chance_fraction;
+        chance = env.chance.open && kept;
+    }
+    std::vector<ChanceOutcome> outcomes;
+    if (chance) {
+        const auto start = std::chrono::steady_clock::now();
+        outcomes = action_outcomes(*env.game, action);
+        env.chance.seconds += seconds_since(start);
+    }
     if (env.trackers.empty()) {
         env.game->execute(action);
         count_awards(env);
-        return;
+    } else {
+        const Game before = *env.game;
+        env.game->execute(action);
+        count_awards(env);
+        for (auto& [seat, tracker] : env.trackers) {
+            (void)seat;
+            tracker.observe(before, action, *env.game);
+        }
+        observe_options(env);
     }
-    const Game before = *env.game;
-    env.game->execute(action);
-    count_awards(env);
-    for (auto& [seat, tracker] : env.trackers) {
-        (void)seat;
-        tracker.observe(before, action, *env.game);
+    if (chance) {
+        const auto start = std::chrono::steady_clock::now();
+        record_chance(env, action, outcomes);
+        env.chance.seconds += seconds_since(start);
     }
-    observe_options(env);
+}
+
+void VecEnv::record_chance(
+    Env& env, const Action& action, std::vector<ChanceOutcome>& outcomes) {
+    if (outcomes.size() < 2) {
+        return;  // one card kind left, one resource to steal, an empty hand: no luck
+    }
+    const Game& game = *env.game;
+    const bool dice = config_.dice_state;
+    // Outcomes that leave the same position are one row: each outcome's
+    // representative is the first outcome equal to it.
+    std::vector<std::size_t> representative(outcomes.size());
+    std::size_t distinct = 0;
+    for (std::size_t i = 0; i < outcomes.size(); ++i) {
+        representative[i] = i;
+        for (std::size_t j = 0; j < i; ++j) {
+            if (representative[j] == j && same_position(outcomes[j].game, outcomes[i].game, dice)) {
+                representative[i] = j;
+                outcomes[j].probability += outcomes[i].probability;
+                break;
+            }
+        }
+        distinct += representative[i] == i ? 1 : 0;
+    }
+    std::size_t actual = outcomes.size();
+    for (std::size_t i = 0; i < outcomes.size(); ++i) {
+        if (representative[i] == i && same_position(outcomes[i].game, game, dice)) {
+            actual = i;
+            break;
+        }
+    }
+    if (actual == outcomes.size()) {
+        throw std::logic_error("a chance action's outcome is not among its enumerated outcomes");
+    }
+    if (distinct < 2) {
+        return;  // every outcome is one position
+    }
+    Env::Chance& chance = env.chance;
+    const auto event = static_cast<std::int32_t>(chance.kinds.size());
+    chance.kinds.push_back(static_cast<std::uint8_t>(
+        action.type == ActionType::roll
+            ? ChanceKind::roll
+            : action.type == ActionType::buy_development_card ? ChanceKind::development_card
+                                                              : ChanceKind::steal));
+    const auto& colors = game.colors();
+    chance.seats.push_back(static_cast<std::int32_t>(
+        std::find(colors.begin(), colors.end(), action.color) - colors.begin()));
+    const std::size_t stride = observation_size();
+    for (std::size_t i = 0; i < outcomes.size(); ++i) {
+        if (representative[i] != i) {
+            continue;
+        }
+        const Game& after = outcomes[i].game;
+        chance.probability.push_back(outcomes[i].probability);
+        chance.event.push_back(event);
+        chance.actual.push_back(i == actual ? 1 : 0);
+        const std::size_t offset = chance.observations.size();
+        chance.observations.resize(offset + stride);  // zeros: the row of an outcome that ends the game
+        const std::optional<Color> winner = after.winning_color();
+        if (winner.has_value()) {
+            chance.observer.push_back(-1);
+            chance.winner.push_back(static_cast<std::int32_t>(
+                std::find(colors.begin(), colors.end(), *winner) - colors.begin()));
+            continue;
+        }
+        const int observer = after.current_player_index();
+        chance.observer.push_back(observer);
+        chance.winner.push_back(-1);
+        const std::span<float> row(chance.observations.data() + offset, stride);
+        if (critic_encoder_.has_value()) {
+            critic_encoder_->encode(after, observer, row);
+        } else {
+            encoder_.encode(after, observer, row);
+        }
+    }
+}
+
+void VecEnv::clear_chance(Env& env, bool open) {
+    Env::Chance& chance = env.chance;
+    chance.open = open;
+    chance.observations.clear();
+    chance.probability.clear();
+    chance.event.clear();
+    chance.actual.clear();
+    chance.observer.clear();
+    chance.winner.clear();
+    chance.kinds.clear();
+    chance.seats.clear();
+}
+
+void VecEnv::gather_chance() {
+    const auto start = std::chrono::steady_clock::now();
+    std::size_t rows = 0;
+    std::size_t events = 0;
+    for (Env& env : envs_) {
+        env.chance.row_offset = rows;
+        env.chance.event_offset = events;
+        rows += env.chance.probability.size();
+        events += env.chance.kinds.size();
+    }
+    const std::size_t stride = observation_size();
+    // Grow only: a resize back up would zero what the copies overwrite.
+    const auto grow = [](auto& values, std::size_t size) {
+        if (values.size() < size) {
+            values.resize(size);
+        }
+    };
+    grow(chance_.observations, rows * stride);
+    grow(chance_.probability, rows);
+    grow(chance_.event, rows);
+    grow(chance_.actual, rows);
+    grow(chance_.observer, rows);
+    grow(chance_.winner, rows);
+    grow(chance_.event_env, events);
+    grow(chance_.event_kind, events);
+    grow(chance_.event_seat, events);
+    if (rows > 0) {
+        const std::function<void(int)> task = [&](int env_index) {
+            const Env::Chance& chance = envs_[static_cast<std::size_t>(env_index)].chance;
+            const std::size_t count = chance.probability.size();
+            if (count == 0) {
+                return;
+            }
+            const std::size_t at = chance.row_offset;
+            std::memcpy(chance_.observations.data() + at * stride, chance.observations.data(),
+                        count * stride * sizeof(float));
+            std::copy(chance.probability.begin(), chance.probability.end(),
+                      chance_.probability.begin() + static_cast<std::ptrdiff_t>(at));
+            std::copy(chance.actual.begin(), chance.actual.end(),
+                      chance_.actual.begin() + static_cast<std::ptrdiff_t>(at));
+            std::copy(chance.observer.begin(), chance.observer.end(),
+                      chance_.observer.begin() + static_cast<std::ptrdiff_t>(at));
+            std::copy(chance.winner.begin(), chance.winner.end(),
+                      chance_.winner.begin() + static_cast<std::ptrdiff_t>(at));
+            for (std::size_t i = 0; i < count; ++i) {
+                chance_.event[at + i] =
+                    chance.event[i] + static_cast<std::int32_t>(chance.event_offset);
+            }
+            for (std::size_t i = 0; i < chance.kinds.size(); ++i) {
+                chance_.event_env[chance.event_offset + i] = env_index;
+                chance_.event_kind[chance.event_offset + i] = chance.kinds[i];
+                chance_.event_seat[chance.event_offset + i] = chance.seats[i];
+            }
+        };
+        pool_->run(config_.num_envs, task);
+    }
+    chance_rows_ = ChanceRows{
+        rows, events, chance_.observations.data(), chance_.probability.data(),
+        chance_.event.data(), chance_.actual.data(), chance_.observer.data(),
+        chance_.winner.data(), chance_.event_env.data(), chance_.event_kind.data(),
+        chance_.event_seat.data()};
+    chance_gather_seconds_ += seconds_since(start);
+}
+
+const ChanceRows& VecEnv::chance_rows() const {
+    if (!config_.chance_outcomes) {
+        throw std::logic_error("this VecEnv records no chance events (chance_outcomes is off)");
+    }
+    return chance_rows_;
+}
+
+double VecEnv::chance_seconds() const noexcept {
+    double total = chance_gather_seconds_;
+    for (const Env& env : envs_) {
+        total += env.chance.seconds;
+    }
+    return total;
 }
 
 // After every move the env plays: two flags read per seat. A change of
@@ -550,6 +819,8 @@ void VecEnv::observe_options(Env& env) {
 void VecEnv::finish_game(int env_index, bool truncated, bool stuck) {
     Env& env = envs_[static_cast<std::size_t>(env_index)];
     const Game& game = *env.game;
+    // The finished game's chance events are complete; the next game's are not recorded.
+    env.chance.open = false;
     shape_rewards(env_index, true);
 
     EpisodeStats::Bucket episode;
@@ -719,6 +990,7 @@ void VecEnv::start_env(int env_index) {
     Env& env = envs_[static_cast<std::size_t>(env_index)];
     env.override.reset();
     env.waiting_written.assign(static_cast<std::size_t>(max_players()), false);
+    clear_chance(env, false);
     clear_transition(env_index);
     if (config_.auto_reset) {
         start_game(env);
@@ -814,6 +1086,7 @@ void VecEnv::check_override(int env_index) {
 void VecEnv::step_env(int env_index) {
     Env& env = envs_[static_cast<std::size_t>(env_index)];
     clear_transition(env_index);
+    clear_chance(env, config_.chance_outcomes);
     if (env.game == nullptr) {
         return;  // idle since its game ended; its rows already say so
     }
@@ -887,8 +1160,14 @@ void VecEnv::start_games(const std::vector<GameStart>& games) {
         }
         write_rows(start.env);
     };
+    for (Env& env : envs_) {
+        clear_chance(env, false);  // the last step's events are gone; a start records none
+    }
     try {
         pool_->run(static_cast<int>(games.size()), task);
+        if (config_.chance_outcomes) {
+            gather_chance();
+        }
     } catch (...) {
         ready_ = false;
         throw;

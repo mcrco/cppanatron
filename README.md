@@ -308,6 +308,37 @@ first selected, and expanded positions drop their games until needed: a
 256-simulation tree takes about 4.4 MB on 2-player BASE, versus 29 MB for
 `MCTSSearch` (`build/cppanatron_search_bench` measures both).
 
+### Whole-turn search
+
+`TurnSearchPool` is a second search with the same pull-based interface
+(`add`, `collect`, `apply`, `cancel`, `done`, `select`, `remove`, `cache`): a
+beam over the searching seat's own turn, the opponent's reply plan after
+every total it can roll, optionally the seat's second turn, and play-outs on
+shared random streams with a luck correction (Clairo's method, written
+afresh on `Game`; `include/cppanatron/turn_search.hpp` describes every
+setting of `TurnSearchConfig`). Two-player games.
+
+```python
+config = cpp.TurnSearchConfig()          # Clairo's defaults; set fields after construction
+config.max_players, config.rounds = 2, 0  # no play-outs: the plan and the reply
+pool = cpp.TurnSearchPool(codec, encoder, config)
+sid = pool.add(game, seed=1, tracker=tracker)   # with a tracker: dealt worlds only
+while (n := pool.collect(observations, ids)):
+    pool.apply(*network(observations[:n]))      # logits [n, A], values [n, P]
+action = codec.decode(game, pool.select(sid))
+pool.moves(sid)    # the first actions compared: action, value, play-outs, paired gain
+pool.stats(sid)    # rows asked and sent by TurnStage, positions, play-outs
+```
+
+A search asks for rows in rounds, and rounds of different searches share a
+batch. Rows are answered in the order a search asked for them, so its choice
+does not depend on the batch size, the threads or what the cache holds.
+`sure_win(game)` is the search's check for a win this turn that draws
+nothing. `tests/test_turn_search.cpp` holds the checks: legal choices over
+random positions, the roll expanded at the balanced deck's odds, the same
+dice for every candidate, the luck correction's zero mean and lower variance,
+no read of the hidden cards, constructed wins.
+
 ## Parity
 
 `cppanatron.parity.new_game(engine, ...)` returns a game with the same

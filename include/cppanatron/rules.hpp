@@ -61,6 +61,16 @@ struct GameRules {
     auto operator<=>(const GameRules&) const = default;
 };
 
+/**
+ * The most pieces a seat and cards a deck can have: a game keeps them in
+ * arrays of these sizes (the base game has 15, 5, 4 and 25; the 5-6 player
+ * extension's deck has 34).
+ */
+inline constexpr int kMaxRoadsPerPlayer = 32;
+inline constexpr int kMaxSettlementsPerPlayer = 16;
+inline constexpr int kMaxCitiesPerPlayer = 16;
+inline constexpr int kMaxDevelopmentCards = 64;
+
 /** Throws std::invalid_argument for rules no game can be played under. */
 inline void validate_rules(const GameRules& rules) {
     if (rules.victory_points_to_win < 1) {
@@ -80,6 +90,18 @@ inline void validate_rules(const GameRules& rules) {
         rules.cities_per_player < 0) {
         throw std::invalid_argument(
             "players need at least two roads and two settlements, and no negative cities");
+    }
+    if (rules.roads_per_player > kMaxRoadsPerPlayer ||
+        rules.settlements_per_player > kMaxSettlementsPerPlayer ||
+        rules.cities_per_player > kMaxCitiesPerPlayer) {
+        throw std::invalid_argument("players have at most 32 roads, 16 settlements and 16 cities");
+    }
+    long long deck = 0;
+    for (int count : rules.development_deck) {
+        deck += count;
+    }
+    if (deck > kMaxDevelopmentCards) {
+        throw std::invalid_argument("the development deck has at most 64 cards");
     }
     if (rules.dice_mode != DiceMode::random && rules.dice_mode != DiceMode::balanced) {
         throw std::invalid_argument("unknown dice mode");

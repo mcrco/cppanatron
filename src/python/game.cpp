@@ -615,8 +615,11 @@ void bind_game(nb::module_& module) {
                 return to_tuple(p.state.development_card_owned_at_start);
             },
             "Whether each playable card type was held at the start of the turn.")
-        .def_prop_ro("settlements", [](const PlayerSnapshot& p) { return p.state.settlements; })
-        .def_prop_ro("cities", [](const PlayerSnapshot& p) { return p.state.cities; })
+        .def_prop_ro(
+            "settlements",
+            [](const PlayerSnapshot& p) { return std::vector<int>(p.state.settlements); })
+        .def_prop_ro(
+            "cities", [](const PlayerSnapshot& p) { return std::vector<int>(p.state.cities); })
         .def_prop_ro(
             "roads",
             [](const PlayerSnapshot& p) {
@@ -688,7 +691,7 @@ void bind_game(nb::module_& module) {
         .def("copy", [](const Game& game) { return Game(game); })
         .def("__copy__", [](const Game& game) { return Game(game); })
         .def("__deepcopy__", [](const Game& game, nb::handle) { return Game(game); }, nb::arg("memo"))
-        .def_prop_ro("colors", &Game::colors, nb::rv_policy::copy)
+        .def_prop_ro("colors", [](const Game& game) { return std::vector<Color>(game.colors()); })
         .def_prop_ro("num_players", [](const Game& game) { return game.colors().size(); })
         .def_prop_ro("current_color", &Game::current_color)
         .def_prop_ro("current_player_index", &Game::current_player_index)

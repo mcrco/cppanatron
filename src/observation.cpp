@@ -441,13 +441,12 @@ double production_sum(const Game& game, Color color) {
         const double probability =
             static_cast<double>(6 - std::abs(7 - *tile.number)) / 36.0;
         for (int node : tile.nodes) {
-            const auto building = board.buildings().find(node);
-            if (building == board.buildings().end() ||
-                building->second.color != color) {
+            const auto building = board.building_at(node);
+            if (!building.has_value() || building->color != color) {
                 continue;
             }
             total += probability *
-                     (building->second.building == Building::settlement ? 1.0
+                     (building->building == Building::settlement ? 1.0
                                                                         : 2.0);
         }
     }

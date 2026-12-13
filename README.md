@@ -325,6 +325,24 @@ observations, rewards and flat action indices. Random streams differ across
 languages; replaying recorded outcomes must reproduce identical states. Map and
 in-game randomness use independent seeds.
 
+A game's state is plain data stored in place: the board keeps buildings,
+roads, the spots still open and each color's road networks in arrays and bit
+sets indexed by the map's node and edge slots, and a game keeps its seats,
+their pieces and the deck in fixed arrays (`InlineVector`). A copy of a board
+allocates nothing, and a copy of a game allocates only its list of playable
+actions, which is what a search does at every node. The sizes are limits: a
+board plays on at most 192 land nodes and 256 land edges (a hexagon of radius
+4 has 150 and 210) and holds at most 48 road networks; a seat has at most 32
+roads, 16 settlements and 16 cities, and a deck at most 64 cards
+(`validate_rules` refuses more). `board.buildings()` and `board.roads()` are
+views in ascending order of node and edge; `board.building_at(node)` reads
+one node.
+
+`build/cppanatron_trajectory_hash` plays random games over players, maps and
+rules and prints a hash per cell of everything each step shows (state, legal
+actions, road networks). A change to how state is kept has to print the same
+lines as the build before it.
+
 `cpp.build_info()` says how the loaded extension was built: the engine repo's
 git commit and whether tracked files were modified (recorded at every build;
 `uv sync`/`uv run` rebuild after a commit or an edit), the compiler, build

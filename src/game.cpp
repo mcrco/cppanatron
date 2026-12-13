@@ -18,6 +18,13 @@ std::size_t resource_index(Resource resource) {
     return static_cast<std::size_t>(resource);
 }
 
+SeatColors seat_colors(const std::vector<Color>& colors) {
+    if (colors.empty() || colors.size() > kColors.size()) {
+        throw std::invalid_argument("game requires one to six colors");
+    }
+    return {colors.begin(), colors.end()};
+}
+
 GameRules base_game_rules(int discard_limit, bool friendly_robber, int victory_points_to_win) {
     GameRules rules;
     rules.victory_points_to_win = victory_points_to_win;
@@ -64,7 +71,7 @@ Game::Game(
     std::shared_ptr<const CatanMap> map,
     std::uint64_t seed,
     const GameRules& rules)
-    : colors_(std::move(colors)),
+    : colors_(seat_colors(colors)),
       players_(colors_.size()),
       board_(std::move(map)),
       random_(seed),
@@ -77,16 +84,14 @@ Game::Game(
       discard_counts_(colors_.size()) {
     validate_rules(rules_);
     board_.count_openhex_roads(rules_.openhex_roads);
-    if (colors_.empty() || colors_.size() > kColors.size()) {
-        throw std::invalid_argument("game requires one to six colors");
-    }
     // A full deck and no history; drawing nothing from random_ keeps random dice as they were.
     dice_ = BalancedDice::fresh(static_cast<int>(colors_.size()));
-    auto unique_colors = colors_;
-    std::sort(unique_colors.begin(), unique_colors.end());
-    if (std::adjacent_find(unique_colors.begin(), unique_colors.end()) !=
-        unique_colors.end()) {
-        throw std::invalid_argument("player colors must be unique");
+    for (std::size_t i = 0; i < colors_.size(); ++i) {
+        for (std::size_t j = 0; j < i; ++j) {
+            if (colors_[i] == colors_[j]) {
+                throw std::invalid_argument("player colors must be unique");
+            }
+        }
     }
     for (PlayerState& player : players_) {
         player.roads_available = rules_.roads_per_player;
@@ -345,17 +350,14 @@ std::vector<Action> Game::generate_playable_actions() const {
                 }
                 std::vector<Color> victims;
                 for (int node : tile.nodes) {
-                    const auto building = board_.buildings().find(node);
-                    if (building == board_.buildings().end() ||
-                        building->second.color == color ||
-                        num_resource_cards(building->second.color) == 0) {
+                    const auto building = board_.building_at(node);
+                    if (!building.has_value() || building->color == color ||
+                        num_resource_cards(building->color) == 0) {
                         continue;
                     }
-                    if (std::find(
-                            victims.begin(),
-                            victims.end(),
-                            building->second.color) == victims.end()) {
-                        victims.push_back(building->second.color);
+                    if (std::find(victims.begin(), victims.end(), building->color) ==
+                        victims.end()) {
+                        victims.push_back(building->color);
                     }
                 }
                 if (victims.empty()) {
@@ -469,13 +471,13 @@ std::vector<Action> Game::generate_playable_actions() const {
     }
 
     std::array<int, 5> rates{4, 4, 4, 4, 4};
-    const auto ports = board_.player_port_resources(color);
-    if (ports.contains(std::nullopt)) {
+    const std::uint8_t ports = board_.player_ports(color);
+    if ((ports & kGenericPortBit) != 0) {
         rates.fill(3);
     }
-    for (const auto port : ports) {
-        if (port.has_value()) {
-            rates[resource_index(*port)] = 2;
+    for (std::size_t resource = 0; resource < rates.size(); ++resource) {
+        if (((ports >> resource) & 1U) != 0) {
+            rates[resource] = 2;
         }
     }
     for (std::size_t offered = 0; offered < kResources.size(); ++offered) {
@@ -800,16 +802,16 @@ void Game::yield_resources(int number) {
         }
         const std::size_t resource = resource_index(*tile.resource);
         for (int node : tile.nodes) {
-            const auto building = board_.buildings().find(node);
-            if (building == board_.buildings().end()) {
+            const auto building = board_.building_at(node);
+            if (!building.has_value()) {
                 continue;
             }
-            if (has_left(building->second.color)) {
+            if (has_left(building->color)) {
                 continue;
             }
             const int count =
-                building->second.building == Building::settlement ? 1 : 2;
-            payouts[static_cast<std::size_t>(player_index(building->second.color))][resource] +=
+                building->building == Building::settlement ? 1 : 2;
+            payouts[static_cast<std::size_t>(player_index(building->color))][resource] +=
                 count;
             totals[resource] += count;
         }
@@ -879,9 +881,8 @@ void Game::apply_roll(const Action& action, std::optional<Dice> replay_dice) {
 bool Game::robber_tile_shielded(const Tile& tile) const {
     return friendly_robber_ &&
            std::any_of(tile.nodes.begin(), tile.nodes.end(), [&](int node) {
-               const auto building = board_.buildings().find(node);
-               return building != board_.buildings().end() &&
-                      player(building->second.color).victory_points <= 2;
+               const auto building = board_.building_at(node);
+               return building.has_value() && player(building->color).victory_points <= 2;
            });
 }
 

@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <iostream>
@@ -9,8 +11,11 @@
 #include <set>
 #include <stdexcept>
 #include <memory>
+#include <new>
 #include <string>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "cppanatron/board.hpp"
@@ -38,6 +43,9 @@ using cppanatron::GameSetup;
 using cppanatron::PlayerSetup;
 using cppanatron::RobberMove;
 using cppanatron::TileKind;
+
+/** Allocations made through operator new, for test_state_is_stored_in_place. */
+std::atomic<long> g_allocations{0};
 
 void require(bool condition, const std::string& message) {
     if (!condition) {
@@ -512,8 +520,8 @@ std::set<Coordinate> robber_candidates(const Game& game) {
 
 bool has_building_of(const Game& game, Coordinate coordinate, Color color) {
     for (int node : game.board().map().tile_at(coordinate).nodes) {
-        const auto building = game.board().buildings().find(node);
-        if (building != game.board().buildings().end() && building->second.color == color) {
+        const auto building = game.board().building_at(node);
+        if (building.has_value() && building->color == color) {
             return true;
         }
     }
@@ -1798,6 +1806,77 @@ void test_explicit_maps_and_shared_boards() {
     require_throws([&] { (void)CatanMap::from_spec(spec); }, "a map needs a desert");
 }
 
+void test_state_is_stored_in_place() {
+    using cppanatron::InlineVector;
+    static_assert(std::is_trivially_copyable_v<cppanatron::PlayerState>);
+
+    InlineVector<int, 4> values{1, 2, 3};
+    values.erase(values.begin());
+    require(values == std::vector<int>{2, 3}, "erase shifts the rest down");
+    values.insert(values.end(), 2, 7);
+    require(values == std::vector<int>{2, 3, 7, 7}, "insert appends copies");
+    require_throws([&] { values.push_back(1); }, "a full inline vector refuses another element");
+    values.clear();
+    require(values == InlineVector<int, 4>{}, "a cleared inline vector equals an empty one");
+
+    // Rules a game has no room for are refused.
+    GameRules roads;
+    roads.roads_per_player = cppanatron::kMaxRoadsPerPlayer + 1;
+    require_throws([&] { cppanatron::validate_rules(roads); }, "too many roads are refused");
+    GameRules deck;
+    deck.development_deck = {60, 2, 2, 2, 5};
+    require_throws([&] { cppanatron::validate_rules(deck); }, "too large a deck is refused");
+
+    // Along random games: the views read what building_at and edge_color
+    // say, a board copy allocates nothing, and a game copy allocates only
+    // its list of playable actions (and the cards of a Year of Plenty).
+    for (int players : {2, 4}) {
+        const std::vector<Color> colors(
+            cppanatron::kColors.begin(), cppanatron::kColors.begin() + players);
+        Game game(colors, MapType::base, 77);
+        std::mt19937_64 rng(5);
+        for (int step = 0; step < 600 && !game.winning_color().has_value(); ++step) {
+            const auto& actions = game.playable_actions();
+            const cppanatron::Action action = actions[rng() % actions.size()];
+            game.execute(action);
+
+            const Board& board = game.board();
+            std::size_t buildings = 0;
+            int last_node = -1;
+            for (const auto& [node, building] : board.buildings()) {
+                require(node > last_node, "buildings come in ascending node order");
+                last_node = node;
+                require(board.building_at(node) == building, "the view reads building_at");
+                ++buildings;
+            }
+            require(buildings == board.buildings().size(), "the view counts its buildings");
+            std::size_t roads_seen = 0;
+            for (const auto& [edge, color] : board.roads()) {
+                require(board.edge_color(edge) == color, "the view reads edge_color");
+                ++roads_seen;
+            }
+            require(roads_seen == board.roads().size(), "the view counts its roads");
+
+            long before = g_allocations.load();
+            const Board board_copy = board;
+            const long for_board = g_allocations.load() - before;
+            require(for_board == 0, "copying a board allocates nothing");
+            require(board_copy.buildings() == board.buildings() && board_copy.roads() == board.roads(),
+                    "a board copy has the board's pieces");
+
+            long expected = game.playable_actions().empty() ? 0 : 1;
+            for (const cppanatron::Action& playable : game.playable_actions()) {
+                expected += std::holds_alternative<std::vector<Resource>>(playable.value) ? 1 : 0;
+            }
+            before = g_allocations.load();
+            const Game copy = game;
+            const long for_game = g_allocations.load() - before;
+            require(for_game == expected, "copying a game allocates only its playable actions");
+            require(copy.search_equivalent(game), "a game copy is the game");
+        }
+    }
+}
+
 int main() {
     try {
         test_explicit_maps_and_shared_boards();
@@ -1837,6 +1916,7 @@ int main() {
         test_domestic_trade_negotiation();
         test_domestic_trade_reject_and_cancel();
         test_six_player_games_and_rules();
+        test_state_is_stored_in_place();
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';
         return 1;
@@ -1844,3 +1924,15 @@ int main() {
     std::cout << "cppanatron board tests passed\n";
     return 0;
 }
+
+// Counted allocations (see g_allocations).
+void* operator new(std::size_t size) {
+    ++g_allocations;
+    if (void* memory = std::malloc(size == 0 ? 1 : size)) {
+        return memory;
+    }
+    throw std::bad_alloc();
+}
+
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }

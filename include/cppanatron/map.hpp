@@ -98,6 +98,21 @@ struct MapTemplate {
 };
 
 /**
+ * The largest maps a Board plays on: a board keeps its pieces in arrays of
+ * these sizes, by slot. A hexagon of radius 4 (61 land tiles) has 150 land
+ * nodes and 210 land edges.
+ */
+inline constexpr int kMaxLandNodes = 192;
+inline constexpr int kMaxLandEdges = 256;
+
+/** A land node's land neighbors (ascending) and the edges to them, as slots. */
+struct NodeLinks {
+    std::array<std::int16_t, 3> nodes{-1, -1, -1};
+    std::array<std::int16_t, 3> edges{-1, -1, -1};
+    std::uint8_t count{};
+};
+
+/**
  * An immutable board layout: tiles, node and edge ids, and the graph caches
  * the rules and encoders query. Games share one map through
  * std::shared_ptr<const CatanMap>; enable_shared_from_this lets a reference
@@ -180,6 +195,14 @@ public:
      * bit 5 for a 3:1 port.
      */
     [[nodiscard]] std::uint8_t node_ports(int node_id) const;
+    /** The land neighbors of the land node at `node_slot` and its edges, as slots. */
+    [[nodiscard]] const NodeLinks& node_links(int node_slot) const noexcept {
+        return node_links_[static_cast<std::size_t>(node_slot)];
+    }
+    /** The node slots of the two ends of the land edge at `edge_slot` (a's, then b's). */
+    [[nodiscard]] std::pair<int, int> edge_node_slots(int edge_slot) const noexcept {
+        return edge_node_slots_[static_cast<std::size_t>(edge_slot)];
+    }
 
 private:
     void index_graph();
@@ -196,6 +219,8 @@ private:
     std::vector<std::vector<int>> neighbors_;
     std::vector<std::vector<int>> adjacent_land_tiles_;
     std::vector<std::uint8_t> node_ports_;
+    std::vector<NodeLinks> node_links_;
+    std::vector<std::pair<int, int>> edge_node_slots_;
 };
 
 /** The port bit for "3:1" in CatanMap::node_ports. */

@@ -616,8 +616,10 @@ void bind_game(nb::module_& module) {
             },
             "Whether each playable card type was held at the start of the turn.")
         .def_prop_ro(
-            "settlements", [](const PlayerSnapshot& p) { return std::vector<int>(p.state.settlements); })
-        .def_prop_ro("cities", [](const PlayerSnapshot& p) { return std::vector<int>(p.state.cities); })
+            "settlements",
+            [](const PlayerSnapshot& p) { return std::vector<int>(p.state.settlements); })
+        .def_prop_ro(
+            "cities", [](const PlayerSnapshot& p) { return std::vector<int>(p.state.cities); })
         .def_prop_ro(
             "roads",
             [](const PlayerSnapshot& p) {

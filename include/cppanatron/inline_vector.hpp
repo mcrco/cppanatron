@@ -6,25 +6,22 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
-#include <iterator>
 #include <stdexcept>
 #include <type_traits>
-#include <utility>
 #include <vector>
 
 namespace cppanatron {
 
 /**
- * A vector whose first N elements live inside it, for the short lists of a
- * game's state: a search copies the game for every node, and copying a list
- * of up to N elements allocates nothing. A list that outgrows N moves to
- * the heap whole (and stays there until it is empty), so any length works.
- * It reads like the std::vector it replaces and converts to and from one.
+ * A vector of at most N trivially copyable elements, stored in place: no
+ * allocation, and a copy is a copy of bytes. It has std::vector's interface
+ * where the engine uses it, and compares like one (by its elements in use).
+ * Growing past N throws std::length_error.
  */
 template <typename T, std::size_t N>
 class InlineVector {
-    // std::vector<bool> packs its bits: it could not hold the overflow.
-    static_assert(!std::is_same_v<T, bool>, "InlineVector<bool> is not supported; use std::uint8_t");
+    static_assert(std::is_trivially_copyable_v<T>);
+    static_assert(N <= UINT16_MAX);
 
 public:
     using value_type = T;
@@ -32,113 +29,121 @@ public:
     using difference_type = std::ptrdiff_t;
     using reference = T&;
     using const_reference = const T&;
+    using pointer = T*;
+    using const_pointer = const T*;
     using iterator = T*;
     using const_iterator = const T*;
 
-    InlineVector() = default;
-    explicit InlineVector(size_type count, const T& value = T()) { resize(count, value); }
-    InlineVector(std::initializer_list<T> values) : InlineVector(values.begin(), values.end()) {}
-    InlineVector(const std::vector<T>& values) : InlineVector(values.begin(), values.end()) {}
-    template <std::input_iterator Iterator>
-    InlineVector(Iterator first, Iterator last) {
-        for (; first != last; ++first) {
-            push_back(*first);
-        }
+    constexpr InlineVector() noexcept = default;
+    /** `count` value-initialized elements. */
+    constexpr explicit InlineVector(std::size_t count) { resize(count); }
+    constexpr InlineVector(std::initializer_list<T> values) {
+        insert(end(), values.begin(), values.end());
+    }
+    template <typename Iterator>
+    constexpr InlineVector(Iterator first, Iterator last) {
+        insert(end(), first, last);
     }
 
-    operator std::vector<T>() const { return std::vector<T>(begin(), end()); }
+    [[nodiscard]] static constexpr std::size_t capacity() noexcept { return N; }
+    [[nodiscard]] constexpr std::size_t size() const noexcept { return size_; }
+    [[nodiscard]] constexpr bool empty() const noexcept { return size_ == 0; }
 
-    [[nodiscard]] size_type size() const noexcept { return heap_.empty() ? size_ : heap_.size(); }
-    [[nodiscard]] bool empty() const noexcept { return size() == 0; }
-    [[nodiscard]] T* data() noexcept { return heap_.empty() ? inline_.data() : heap_.data(); }
-    [[nodiscard]] const T* data() const noexcept { return heap_.empty() ? inline_.data() : heap_.data(); }
-    [[nodiscard]] iterator begin() noexcept { return data(); }
-    [[nodiscard]] iterator end() noexcept { return data() + size(); }
-    [[nodiscard]] const_iterator begin() const noexcept { return data(); }
-    [[nodiscard]] const_iterator end() const noexcept { return data() + size(); }
-    [[nodiscard]] T& operator[](size_type index) noexcept { return data()[index]; }
-    [[nodiscard]] const T& operator[](size_type index) const noexcept { return data()[index]; }
-    [[nodiscard]] T& at(size_type index) { return data()[checked(index)]; }
-    [[nodiscard]] const T& at(size_type index) const { return data()[checked(index)]; }
-    [[nodiscard]] T& front() noexcept { return data()[0]; }
-    [[nodiscard]] const T& front() const noexcept { return data()[0]; }
-    [[nodiscard]] T& back() noexcept { return data()[size() - 1]; }
-    [[nodiscard]] const T& back() const noexcept { return data()[size() - 1]; }
+    [[nodiscard]] constexpr T* data() noexcept { return items_.data(); }
+    [[nodiscard]] constexpr const T* data() const noexcept { return items_.data(); }
+    [[nodiscard]] constexpr iterator begin() noexcept { return data(); }
+    [[nodiscard]] constexpr const_iterator begin() const noexcept { return data(); }
+    [[nodiscard]] constexpr iterator end() noexcept { return data() + size_; }
+    [[nodiscard]] constexpr const_iterator end() const noexcept { return data() + size_; }
 
-    void push_back(T value) {
-        if (!heap_.empty()) {
-            heap_.push_back(std::move(value));
-        } else if (size_ < N) {
-            inline_[size_++] = std::move(value);
-        } else {
-            heap_.reserve(2 * N + 1);
-            heap_.assign(std::make_move_iterator(inline_.begin()), std::make_move_iterator(inline_.end()));
-            heap_.push_back(std::move(value));
-            inline_.fill(T());
-            size_ = 0;
-        }
+    [[nodiscard]] constexpr T& operator[](std::size_t index) noexcept { return items_[index]; }
+    [[nodiscard]] constexpr const T& operator[](std::size_t index) const noexcept {
+        return items_[index];
     }
-
-    void pop_back() {
-        if (!heap_.empty()) {
-            heap_.pop_back();
-        } else {
-            // An unused slot holds a default value: nothing stale is copied or kept alive.
-            inline_[--size_] = T();
-        }
+    [[nodiscard]] constexpr T& at(std::size_t index) {
+        check_index(index);
+        return items_[index];
     }
+    [[nodiscard]] constexpr const T& at(std::size_t index) const {
+        check_index(index);
+        return items_[index];
+    }
+    [[nodiscard]] constexpr T& front() noexcept { return items_[0]; }
+    [[nodiscard]] constexpr const T& front() const noexcept { return items_[0]; }
+    [[nodiscard]] constexpr T& back() noexcept { return items_[size_ - 1U]; }
+    [[nodiscard]] constexpr const T& back() const noexcept { return items_[size_ - 1U]; }
 
-    iterator erase(const_iterator position) {
-        const auto index = static_cast<size_type>(position - begin());
-        std::move(begin() + index + 1, end(), begin() + index);
+    constexpr void clear() noexcept {
+        // Unused slots stay value-initialized, so equal vectors are equal bytes.
+        std::fill(begin(), end(), T{});
+        size_ = 0;
+    }
+    constexpr void resize(std::size_t count) {
+        check_room(count);
+        if (count < size_) {
+            std::fill(data() + count, end(), T{});
+        }
+        size_ = static_cast<std::uint16_t>(count);
+    }
+    constexpr void push_back(const T& value) {
+        check_room(size_ + std::size_t{1});
+        items_[size_++] = value;
+    }
+    constexpr void pop_back() noexcept { items_[--size_] = T{}; }
+
+    constexpr iterator erase(const_iterator position) noexcept {
+        const iterator at = begin() + (position - begin());
+        std::move(at + 1, end(), at);
         pop_back();
-        return begin() + index;
+        return at;
     }
-
     /** `count` copies of `value` before `position`. */
-    iterator insert(const_iterator position, size_type count, const T& value) {
-        const auto index = static_cast<size_type>(position - begin());
-        for (size_type i = 0; i < count; ++i) {
-            push_back(value);
-        }
-        std::rotate(begin() + index, end() - count, end());
-        return begin() + index;
+    constexpr iterator insert(const_iterator position, std::size_t count, const T& value) {
+        const iterator at = open(position, count);
+        std::fill(at, at + count, value);
+        return at;
+    }
+    template <typename Iterator>
+        requires(!std::is_integral_v<Iterator>)
+    constexpr iterator insert(const_iterator position, Iterator first, Iterator last) {
+        const iterator at = open(position, static_cast<std::size_t>(std::distance(first, last)));
+        std::copy(first, last, at);
+        return at;
     }
 
-    void resize(size_type count, const T& value = T()) {
-        while (size() > count) {
-            pop_back();
-        }
-        while (size() < count) {
-            push_back(value);
-        }
+    /** The elements as a std::vector. */
+    [[nodiscard]] operator std::vector<T>() const { return {begin(), end()}; }  // NOLINT
+    [[nodiscard]] bool operator==(const std::vector<T>& other) const noexcept {
+        return std::equal(begin(), end(), other.begin(), other.end());
     }
-
-    void clear() noexcept { resize(0); }
-
-    friend bool operator==(const InlineVector& lhs, const InlineVector& rhs) {
-        return std::equal(lhs.begin(), lhs.end(), rhs.begin(), rhs.end());
+    [[nodiscard]] constexpr bool operator==(const InlineVector& other) const noexcept {
+        return std::equal(begin(), end(), other.begin(), other.end());
     }
-    friend bool operator==(const InlineVector& lhs, const std::vector<T>& rhs) {
-        return std::equal(lhs.begin(), lhs.end(), rhs.begin(), rhs.end());
-    }
-    friend auto operator<=>(const InlineVector& lhs, const InlineVector& rhs) {
-        return std::lexicographical_compare_three_way(lhs.begin(), lhs.end(), rhs.begin(), rhs.end());
+    [[nodiscard]] constexpr auto operator<=>(const InlineVector& other) const noexcept {
+        return std::lexicographical_compare_three_way(begin(), end(), other.begin(), other.end());
     }
 
 private:
-    [[nodiscard]] size_type checked(size_type index) const {
-        if (index >= size()) {
-            throw std::out_of_range("InlineVector index out of range");
+    constexpr void check_room(std::size_t count) const {
+        if (count > N) {
+            throw std::length_error("an inline vector is full");
         }
-        return index;
+    }
+    constexpr void check_index(std::size_t index) const {
+        if (index >= size_) {
+            throw std::out_of_range("inline vector index out of range");
+        }
+    }
+    constexpr iterator open(const_iterator position, std::size_t count) {
+        check_room(size_ + count);
+        const iterator at = begin() + (position - begin());
+        std::move_backward(at, end(), end() + count);
+        size_ = static_cast<std::uint16_t>(size_ + count);
+        return at;
     }
 
-    std::array<T, N> inline_{};
-    /** Every element once there are more than N; empty otherwise. */
-    std::vector<T> heap_;
-    /** Elements in inline_ (0 while they are in heap_). */
-    std::uint32_t size_{};
+    std::array<T, N> items_{};
+    std::uint16_t size_{};
 };
 
 }  // namespace cppanatron

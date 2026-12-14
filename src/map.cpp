@@ -599,6 +599,28 @@ void CatanMap::index_graph() {
         std::sort(neighbors.begin(), neighbors.end());
     }
 
+    node_links_.assign(land_node_list_.size(), {});
+    edge_node_slots_.clear();
+    for (std::size_t slot = 0; slot < land_edges_.size(); ++slot) {
+        const Edge edge = land_edges_[slot];
+        edge_node_slots_.emplace_back(
+            node_slots_[static_cast<std::size_t>(edge.a)],
+            node_slots_[static_cast<std::size_t>(edge.b)]);
+    }
+    for (std::size_t slot = 0; slot < land_node_list_.size(); ++slot) {
+        const int node = land_node_list_[slot];
+        NodeLinks& links = node_links_[slot];
+        for (int neighbor : neighbors_[static_cast<std::size_t>(node)]) {
+            if (links.count == links.nodes.size()) {
+                throw std::logic_error("a land node has more than three land neighbors");
+            }
+            links.nodes[links.count] =
+                static_cast<std::int16_t>(node_slots_[static_cast<std::size_t>(neighbor)]);
+            links.edges[links.count] = static_cast<std::int16_t>(edge_slot(Edge{node, neighbor}));
+            ++links.count;
+        }
+    }
+
     adjacent_land_tiles_.assign(size, {});
     for (int tile_index : land_tile_indices_) {
         for (int node : tiles_[static_cast<std::size_t>(tile_index)].nodes) {

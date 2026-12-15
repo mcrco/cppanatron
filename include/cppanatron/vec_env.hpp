@@ -109,6 +109,17 @@ struct VecEnvConfig {
      * removes that share of the chance noise at that share of the cost).
      */
     double chance_fraction{1.0};
+    /**
+     * Record, for every learner decision a step applies in a game with another
+     * learner seat, the position each of the seat's legal actions leads to
+     * (MoveRows), for a baseline over the mover's own sampling: the other
+     * seats' returns lose (the value after the action played) minus (the
+     * policy-weighted mean over all legal actions). Off by default: nothing is
+     * recorded and a step costs what it did. Independent of chance_outcomes,
+     * but with it an action played that leads to a recorded chance event
+     * refers to that event in place of rows of its own.
+     */
+    bool move_outcomes{false};
 };
 
 /** The kind of a recorded chance event (ChanceRows::event_kind). */
@@ -160,6 +171,55 @@ struct ChanceRows {
     const std::int32_t* event_env{};  // [events] ascending; an env's events in the order played
     const std::uint8_t* event_kind{}; // [events] ChanceKind
     const std::int32_t* event_seat{}; // [events] the seat that played the chance action
+};
+
+/**
+ * The learner decisions of the last step() and where each of their legal
+ * actions leads (with VecEnvConfig::move_outcomes), as views that stay valid
+ * until the next step, reset or start_games.
+ *
+ * A move is the decision a step applied in an env: recorded when the seat had
+ * more than one legal action (always, for a decision the VecEnv waited on),
+ * the action came through the action space (not set_action) and another seat
+ * of the game is a learner. Each legal action-space index of the position is
+ * one alternative (`alt_action`; `alt_actual` marks the one played). An
+ * alternative's value for a seat is the odds-weighted mean of its rows'
+ * values, where its rows describe its **afterstate**, found without playing
+ * anything random:
+ *
+ *  - the action is a chance action (ChanceKind): one row per distinct outcome
+ *    with the engine's exact odds, the position right after the outcome, as
+ *    ChanceRows has them;
+ *  - else the action is played and then every forced move (a seat with one
+ *    legal action, whatever its kind) until: the game ends (a row with
+ *    `winner`, or with winner and observer -1 when it ends without a winner:
+ *    the turn limit, a stuck game; every seat's value is then 0); a seat has
+ *    more than one legal action (one row: that position, encoded for that
+ *    seat); or the forced move is a chance action (one row per distinct
+ *    outcome of it, as above).
+ *
+ * The alternative that was played spends no rows when the step itself met
+ * its afterstate: `alt_source` is the index of the step's chance event (in
+ * ChanceRows) that is its chance node, whose odds-weighted mean is then its
+ * value, or -2 when it is the position of the env's next learner decision in
+ * the same game (the env's new observation rows). -1: the alternative's own
+ * rows.
+ */
+struct MoveRows {
+    std::size_t rows{};
+    std::size_t alternatives{};
+    std::size_t moves{};
+    const float* observations{};       // [rows, observation_size()]
+    const double* probability{};       // [rows] sums to 1 over an alternative's rows
+    const std::int32_t* alternative{}; // [rows] index into the alt arrays, ascending
+    const std::int32_t* observer{};    // [rows] the seat the row is encoded for, -1 if the game ended
+    const std::int32_t* winner{};      // [rows] the winning seat if the game ended with one, else -1
+    const std::int32_t* alt_move{};    // [alternatives] index into the move arrays, ascending
+    const std::int32_t* alt_action{};  // [alternatives] the action-space index
+    const std::uint8_t* alt_actual{};  // [alternatives] 1 for the action played (one per move)
+    const std::int32_t* alt_source{};  // [alternatives] -1 own rows, -2 the next decision, else a chance event
+    const std::int32_t* move_env{};    // [moves] ascending
+    const std::int32_t* move_seat{};   // [moves] the seat that decided
 };
 
 /** An exact game for VecEnv::start_games (schedule mode). */
@@ -398,6 +458,14 @@ public:
      * threads) and gathering them (the calling thread's wall time).
      */
     [[nodiscard]] double chance_seconds() const noexcept;
+    /**
+     * The last step's learner decisions and their alternatives
+     * (VecEnvConfig::move_outcomes); throws std::logic_error when the VecEnv
+     * records none.
+     */
+    [[nodiscard]] const MoveRows& move_rows() const;
+    /** Thread-seconds spent recording and gathering move alternatives so far. */
+    [[nodiscard]] double move_seconds() const noexcept;
     /** Seeds of an env's current (or last) game: dice, cards and steals, and bots. */
     [[nodiscard]] std::uint64_t game_seed(int env_index) const;
     [[nodiscard]] std::uint64_t bot_seed(int env_index) const;
@@ -414,7 +482,16 @@ private:
     void start_game(Env& env);
     void play(Env& env, Action action);
     void count_awards(Env& env);
-    void record_chance(Env& env, const Action& action, std::vector<ChanceOutcome>& outcomes);
+    std::int32_t record_chance(
+        Env& env, const Action& action, std::vector<ChanceOutcome>& outcomes,
+        const std::vector<std::size_t>& representative);
+    void record_move(int env_index);
+    void move_position(Env& env, const Game& game, double probability, bool truncated);
+    void move_outcomes(
+        Env& env, const std::vector<ChanceOutcome>& outcomes,
+        const std::vector<std::size_t>& representative);
+    void settle_move(Env& env, bool truncated);
+    void gather_moves();
     void clear_chance(Env& env, bool open);
     void gather_chance();
     void observe_options(Env& env);
@@ -453,6 +530,23 @@ private:
     ChanceStore chance_;
     ChanceRows chance_rows_{};
     double chance_gather_seconds_{};
+    /** move_outcomes: the last step's moves gathered from the envs, and their views. */
+    struct MoveStore {
+        std::vector<float> observations;
+        std::vector<double> probability;
+        std::vector<std::int32_t> alternative;
+        std::vector<std::int32_t> observer;
+        std::vector<std::int32_t> winner;
+        std::vector<std::int32_t> alt_move;
+        std::vector<std::int32_t> alt_action;
+        std::vector<std::uint8_t> alt_actual;
+        std::vector<std::int32_t> alt_source;
+        std::vector<std::int32_t> move_env;
+        std::vector<std::int32_t> move_seat;
+    };
+    MoveStore moves_;
+    MoveRows move_rows_{};
+    double move_gather_seconds_{};
 };
 
 }  // namespace cppanatron

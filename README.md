@@ -135,6 +135,30 @@ by a hash of the game's seed and the event's number, not by its outcome.
 Recording costs about 9 µs per outcome row on one thread (a game copy, the
 replayed action and the encoding).
 
+`cpp.VecEnv(..., move_outcomes=True)` records, for the learner decision a
+step applies in a game with another learner seat, where every legal action of
+the seat leads, for a baseline over the mover's own sampling (the other
+seats' returns lose the value after the action played minus the
+policy-weighted mean over the legal actions). `move_rows()` returns the last
+step's moves as read-only views: per move `move_env` and `move_seat`; per
+legal action index one alternative (`alt_move`, `alt_action`, `alt_actual`
+for the one played, which is the move's last, `alt_source`); and the rows of
+each alternative's afterstate (`alternative`, `probability` summing to 1 per
+alternative, `observations`, `observer`, `winner`, as in `chance_rows()`). The
+afterstate is found without playing anything random: the outcomes of a chance
+action; else the position after the action and every forced move that
+follows it, up to a seat with more than one legal action (one row), the end
+of the game (one row: `winner`, or `observer` and `winner` both -1 for a game
+that ends without one, worth 0 to every seat) or a forced chance action (one
+row per distinct outcome). The action played spends no rows when the step
+itself met its afterstate: `alt_source` is the index in `chance_rows()` of
+the step's event at its chance node (the event's odds-weighted mean is the
+alternative's value), or -2 for the env's next learner decision in the same
+game (the env's new observation rows); -1 means the alternative's own rows
+(an event that was not recorded, or a bot about to choose). A game with one
+learner seat and an action given by `set_action` record nothing. It is
+independent of `chance_outcomes` and changes no game.
+
 For evaluation, `cpp.VecEnv(..., auto_reset=False)` is schedule mode: envs
 sit idle until `start_games([{"env": e, "map": ..., "game_seed": ...,
 "seats": ["learner", "F", ...], "bot_seed": ..., "lineup_slots": [...]}])`

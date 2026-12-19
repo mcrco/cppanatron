@@ -80,6 +80,16 @@ void bind_search_pool(nb::module_& module) {
             "GUMBEL", RootSelection::gumbel,
             "Gumbel-Top-k with Sequential Halving (Danihelka et al., 2022).");
 
+    nb::enum_<WorldChoice>(
+        module, "WorldChoice", "Which root worlds a determinized search takes from the HandTracker.")
+        .value(
+            "SAMPLE", WorldChoice::sample,
+            "``determinizations`` draws of ``sample_world``; equal draws share a tree.")
+        .value(
+            "LIKELY", WorldChoice::likely,
+            "The ``determinizations`` most likely deals of the hidden cards "
+            "(``likely_worlds``), each weighted by its probability among them.");
+
     const SearchConfig defaults;
     nb::class_<SearchConfig>(
         module, "SearchConfig",
@@ -100,7 +110,32 @@ void bind_search_pool(nb::module_& module) {
         "threads: for collect/apply across searches (0 = all cores).\n"
         "transpositions: share one node between every order of actions reaching\n"
         "  the same position below the root's children (builds, discards and bank\n"
-        "  trades in any order); off, every path has its own nodes.")
+        "  trades in any order); off, every path has its own nodes.\n"
+        "root_policy_temperature: a PUCT root selects by its priors raised to\n"
+        "  1 / temperature and renormalized, before the noise (1 = as they are).\n"
+        "forced_playouts: KataGo's k (2 there; 0 = off). A PUCT root action with a\n"
+        "  visit but fewer than sqrt(k * prior * total root visits) of them is\n"
+        "  selected before PUCT is asked, the one furthest below first; the prior is\n"
+        "  the one the root selects by, and visits include leaves awaiting\n"
+        "  evaluation. An action without a visit is not forced.\n"
+        "collision_retries: 0 ends a search's round at the first descent that reaches\n"
+        "  a leaf still awaiting evaluation. Above 0 such a descent is given up and\n"
+        "  the next made at once, with one visit left on its path until the round's\n"
+        "  leaves are issued (then taken back), up to this many collisions in a row;\n"
+        "  forced playouts then pass over a root action awaiting its evaluation.\n"
+        "exclude_inflight: value means (first-play urgency, chance averages, Q) are\n"
+        "  over evaluated visits only; visits in flight still count in the visit\n"
+        "  counts exploration divides by. Off, a visit in flight is worth 0.\n"
+        "free_backlog: the most tree nodes that remove, advance and reroot may leave\n"
+        "  for the pool's threads to free (at the next collect, or when more would\n"
+        "  pass it) instead of freeing them in the call; 0, or one thread: all in the\n"
+        "  call. No result depends on it.\n"
+        "world_choice: WorldChoice. SAMPLE draws the root worlds; LIKELY takes the\n"
+        "  most likely deals of the hidden cards and gives each world its\n"
+        "  probability's share of the simulations (PUCT) or of every root action's\n"
+        "  simulations, log-priors and root value (Gumbel). LIKELY needs\n"
+        "  determinizations and a position ``likely_worlds`` can list (every\n"
+        "  two-player one).")
         .def(
             "__init__",
             [](SearchConfig* self, double c_puct, int simulations, int max_pending, RootSelection root,
@@ -108,12 +143,14 @@ void bind_search_pool(nb::module_& module) {
                double gumbel_scale, double gumbel_c_visit, double gumbel_c_scale,
                bool gumbel_rescale_values, int determinizations, int max_players, double fpu_value,
                double fpu_reduction, bool skip_forced, bool release_games, int threads,
-               bool transpositions) {
+               bool transpositions, double root_policy_temperature, double forced_playouts,
+               int free_backlog, WorldChoice world_choice, int collision_retries, bool exclude_inflight) {
                 new (self) SearchConfig{
                     c_puct, simulations, max_pending, root, dirichlet_alpha, dirichlet_fraction,
                     gumbel_considered, gumbel_scale, gumbel_c_visit, gumbel_c_scale,
                     gumbel_rescale_values, determinizations, max_players, fpu_value, fpu_reduction,
-                    skip_forced, release_games, threads, transpositions};
+                    skip_forced, release_games, threads, transpositions, root_policy_temperature,
+                    forced_playouts, free_backlog, world_choice, collision_retries, exclude_inflight};
             },
             nb::kw_only(), nb::arg("c_puct") = defaults.c_puct,
             nb::arg("simulations") = defaults.simulations,
@@ -130,7 +167,13 @@ void bind_search_pool(nb::module_& module) {
             nb::arg("fpu_reduction") = defaults.fpu_reduction,
             nb::arg("skip_forced") = defaults.skip_forced,
             nb::arg("release_games") = defaults.release_games, nb::arg("threads") = defaults.threads,
-            nb::arg("transpositions") = defaults.transpositions)
+            nb::arg("transpositions") = defaults.transpositions,
+            nb::arg("root_policy_temperature") = defaults.root_policy_temperature,
+            nb::arg("forced_playouts") = defaults.forced_playouts,
+            nb::arg("free_backlog") = defaults.free_backlog,
+            nb::arg("world_choice") = defaults.world_choice,
+            nb::arg("collision_retries") = defaults.collision_retries,
+            nb::arg("exclude_inflight") = defaults.exclude_inflight)
         .def_rw("c_puct", &SearchConfig::c_puct)
         .def_rw("simulations", &SearchConfig::simulations)
         .def_rw("max_pending", &SearchConfig::max_pending)
@@ -150,20 +193,29 @@ void bind_search_pool(nb::module_& module) {
         .def_rw("release_games", &SearchConfig::release_games)
         .def_rw("threads", &SearchConfig::threads)
         .def_rw("transpositions", &SearchConfig::transpositions)
+        .def_rw("root_policy_temperature", &SearchConfig::root_policy_temperature)
+        .def_rw("forced_playouts", &SearchConfig::forced_playouts)
+        .def_rw("free_backlog", &SearchConfig::free_backlog)
+        .def_rw("world_choice", &SearchConfig::world_choice)
+        .def_rw("collision_retries", &SearchConfig::collision_retries)
+        .def_rw("exclude_inflight", &SearchConfig::exclude_inflight)
         .def("__repr__", [](const SearchConfig& c) {
             return nb::str(
                        "SearchConfig(c_puct={}, simulations={}, max_pending={}, root={!r}, "
                        "dirichlet_alpha={}, dirichlet_fraction={}, gumbel_considered={}, "
                        "gumbel_scale={}, gumbel_c_visit={}, gumbel_c_scale={}, "
-                       "gumbel_rescale_values={}, determinizations={}, max_players={}, "
+                       "gumbel_rescale_values={}, determinizations={}, world_choice={!r}, max_players={}, "
                        "fpu_value={}, fpu_reduction={}, skip_forced={}, release_games={}, threads={}, "
-                       "transpositions={})")
+                       "transpositions={}, root_policy_temperature={}, forced_playouts={}, "
+                       "free_backlog={}, collision_retries={}, exclude_inflight={})")
                 .format(
                     c.c_puct, c.simulations, c.max_pending, c.root, c.dirichlet_alpha,
                     c.dirichlet_fraction, c.gumbel_considered, c.gumbel_scale, c.gumbel_c_visit,
-                    c.gumbel_c_scale, c.gumbel_rescale_values, c.determinizations, c.max_players,
+                    c.gumbel_c_scale, c.gumbel_rescale_values, c.determinizations, c.world_choice,
+                    c.max_players,
                     c.fpu_value, c.fpu_reduction, c.skip_forced, c.release_games, c.threads,
-                    c.transpositions);
+                    c.transpositions, c.root_policy_temperature, c.forced_playouts, c.free_backlog,
+                    c.collision_retries, c.exclude_inflight);
         });
 
     nb::class_<SearchStats>(module, "SearchStats", "Counters of one search.")
@@ -210,7 +262,82 @@ void bind_search_pool(nb::module_& module) {
         .def_ro("ply_depth_sum", &SearchStats::ply_depth_sum)
         .def_ro("choice_depth_sum", &SearchStats::choice_depth_sum)
         .def_ro("tree_bytes", &SearchStats::tree_bytes, "Tree storage excluding the games' heap.")
+        .def_ro("collisions", &SearchStats::collisions,
+                "Descents that reached a leaf still awaiting its evaluation.")
+        .def_ro("in_flight", &SearchStats::in_flight,
+                "exclude_inflight: visits in flight over the tree's nodes (0 with nothing pending).")
         .def_ro("lane", &SearchStats::lane, "The worker thread the search runs on.");
+
+    nb::class_<EvalCacheStats>(module, "EvalCacheStats", "An EvalCache's counts since it was made.")
+        .def_ro("leaves", &EvalCacheStats::leaves, "Leaves applied by pools with the cache, roots included.")
+        .def_ro("hits", &EvalCacheStats::hits, "Of them, answered from the table.")
+        .def_ro("repeats", &EvalCacheStats::repeats, "Of them, answered by another leaf's row of the same round.")
+        .def_ro("stored", &EvalCacheStats::stored, "Rows whose outputs were written to the table.")
+        .def_ro("replaced", &EvalCacheStats::replaced, "Of them, written over a live entry.")
+        .def_ro("clears", &EvalCacheStats::clears)
+        .def_ro("entries", &EvalCacheStats::entries, "Live entries now.")
+        .def("__repr__", [](const EvalCacheStats& s) {
+            return nb::str("EvalCacheStats(leaves={}, hits={}, repeats={}, stored={}, replaced={}, clears={}, "
+                           "entries={})")
+                .format(s.leaves, s.hits, s.repeats, s.stored, s.replaced, s.clears, s.entries);
+        });
+
+    nb::class_<EvalCache>(
+        module, "EvalCache",
+        "A network's outputs by observation row, for the SearchPools that share the\n"
+        "network (``SearchPool.cache``).\n\n"
+        "A leaf whose row the table holds, or whose row another leaf of the same round\n"
+        "has, is not written to the batch and gets that row's outputs at ``apply``. A\n"
+        "row's outputs are a function of its bytes, so with an evaluator whose outputs\n"
+        "do not depend on the batch the searches are the same with and without a\n"
+        "cache. The key is a 128-bit hash of the row's bytes, computed on the pool's\n"
+        "threads. The table holds ``entries`` rows (``entry_bytes`` each, taken as\n"
+        "they are written) in sets of four; a new row replaces the one of its set\n"
+        "used longest ago.\n\n"
+        "The outputs belong to one set of weights: call ``clear`` whenever the\n"
+        "network changes. Entries from before a clear are never served, and a round\n"
+        "collected before it stores nothing after it. Thread-safe.")
+        .def(
+            "__init__",
+            [](EvalCache* self, std::size_t action_size, int max_players, std::size_t entries) {
+                new (self) EvalCache(action_size, max_players, entries);
+            },
+            nb::arg("action_size"), nb::arg("max_players"), nb::kw_only(), nb::arg("entries"))
+        .def_static(
+            "entry_bytes", &EvalCache::entry_bytes, nb::arg("action_size"), nb::arg("max_players"),
+            "Memory one entry takes for these output sizes.")
+        .def_prop_ro("action_size", &EvalCache::action_size)
+        .def_prop_ro("max_players", &EvalCache::max_players)
+        .def_prop_ro("capacity", &EvalCache::capacity, "Entries the table holds when full.")
+        .def_prop_ro("bytes", &EvalCache::bytes, "Memory of the full table.")
+        .def_prop_ro("generation", &EvalCache::generation, "Counts clears (from 1).")
+        .def_prop_ro("stats", &EvalCache::stats)
+        .def("__len__", [](const EvalCache& cache) { return cache.stats().entries; })
+        .def("clear", &EvalCache::clear, "Forget every entry: the network's weights changed.")
+        .def(
+            "find",
+            [](EvalCache& cache, InputVector<float> row) -> nb::object {
+                std::vector<float> logits(cache.action_size());
+                std::vector<float> values(static_cast<std::size_t>(cache.max_players()));
+                const EvalCache::Key key = EvalCache::key(std::span<const float>(row.data(), row.shape(0)));
+                if (!cache.find(key, cache.generation(), logits, values)) {
+                    return nb::none();
+                }
+                return nb::make_tuple(to_numpy(std::move(logits)), to_numpy(std::move(values)));
+            },
+            nb::arg("row"),
+            "(logits, values) stored for an observation row (float32), or None. Counts\n"
+            "as a use of the entry.")
+        .def(
+            "store",
+            [](EvalCache& cache, InputVector<float> row, InputVector<float> logits, InputVector<float> values) {
+                cache.store(
+                    EvalCache::key(std::span<const float>(row.data(), row.shape(0))), cache.generation(),
+                    std::span<const float>(logits.data(), logits.shape(0)),
+                    std::span<const float>(values.data(), values.shape(0)));
+            },
+            nb::arg("row"), nb::arg("logits"), nb::arg("values"),
+            "Store a row's outputs (what a pool does at ``apply``).");
 
     nb::class_<SearchPool>(
         module, "SearchPool",
@@ -239,19 +366,41 @@ void bind_search_pool(nb::module_& module) {
         .def("__contains__", &SearchPool::contains, nb::arg("id"))
         .def_prop_ro("ids", &SearchPool::ids)
         .def_prop_ro("pending", &SearchPool::pending, "Rows of the last collect awaiting apply.")
+        .def_prop_rw(
+            "cache", &SearchPool::cache, &SearchPool::set_cache, nb::arg("cache").none(),
+            "An EvalCache shared with the other pools of the same network (None: none,\n"
+            "the default). A round still issues the same leaves in the same order, but\n"
+            "``collect`` writes (and counts) rows only for the leaves whose outputs are\n"
+            "not known: not for a leaf whose row the cache holds, nor for one whose row\n"
+            "an earlier leaf of the round has; a root always gets its row. ``apply``\n"
+            "takes outputs for the written rows, gives every leaf its row's and stores\n"
+            "the new ones. A round that needs no row is applied inside ``collect``,\n"
+            "which goes on to the next, so 0 rows still means every search is done.\n"
+            "RuntimeError while rows await ``apply``; ValueError if the cache's output\n"
+            "sizes are not the pool's.")
+        .def_prop_ro(
+            "unfreed_nodes", &SearchPool::unfreed_nodes,
+            "Tree nodes that remove, advance and reroot discarded and nothing has freed\n"
+            "yet: at most ``SearchConfig.free_backlog``.")
         .def(
             "add",
             [](SearchPool& pool, const Game& game, std::uint64_t seed, const HandTracker* tracker,
                bool ignore_tracker, std::optional<TrackerMode> deal, std::optional<int> simulations,
-               std::optional<int> max_pending, std::optional<double> dirichlet_alpha) {
+               std::optional<int> max_pending, std::optional<double> dirichlet_alpha,
+               std::optional<double> root_policy_temperature, std::optional<double> forced_playouts,
+               std::optional<RootSelection> root) {
                 return pool.add(
-                    game, seed, SearchOptions{simulations, max_pending, dirichlet_alpha}, tracker,
-                    ignore_tracker, deal);
+                    game, seed,
+                    SearchOptions{
+                        simulations, max_pending, dirichlet_alpha, root_policy_temperature, forced_playouts,
+                        root},
+                    tracker, ignore_tracker, deal);
             },
             nb::arg("game"), nb::arg("seed") = 0, nb::arg("tracker") = nb::none(), nb::kw_only(),
             nb::arg("ignore_tracker") = false, nb::arg("deal") = nb::none(),
             nb::arg("simulations") = nb::none(), nb::arg("max_pending") = nb::none(),
-            nb::arg("dirichlet_alpha") = nb::none(),
+            nb::arg("dirichlet_alpha") = nb::none(), nb::arg("root_policy_temperature") = nb::none(),
+            nb::arg("forced_playouts") = nb::none(), nb::arg("root") = nb::none(),
             "Start a search for ``game``'s player to move; returns its id. With\n"
             "determinizations the root worlds are sampled from ``tracker``, which\n"
             "must follow that player, and the root offers exactly ``game``'s legal\n"
@@ -261,8 +410,13 @@ void bind_search_pool(nb::module_& module) {
             "by default). Without determinizations the search reads ``game`` as is,\n"
             "hidden cards included (an oracle), so a ``tracker`` raises ValueError\n"
             "unless ``ignore_tracker=True``. A finished game's search is done at once.\n"
-            "``simulations``, ``max_pending`` and ``dirichlet_alpha`` are this search's\n"
-            "own in place of the pool's config (None: the config's).")
+            "With ``world_choice=WorldChoice.LIKELY`` the worlds are the most likely\n"
+            "deals ``likely_worlds`` lists, whatever the seed (ValueError when the\n"
+            "position has too many to list).\n"
+            "``simulations``, ``max_pending``, ``dirichlet_alpha``,\n"
+            "``root_policy_temperature``, ``forced_playouts`` and ``root`` (a\n"
+            "RootSelection) are this search's own in place of the pool's config (None:\n"
+            "the config's). A Gumbel root takes no root temperature or forced playouts.")
         .def(
             "collect",
             [](SearchPool& pool, OutputMatrix<float> observations, OutputVector<std::int64_t> ids) {
@@ -338,9 +492,45 @@ void bind_search_pool(nb::module_& module) {
                     owned->data(), {owned->size() / actions, actions}, deleter);
             },
             nb::arg("id"),
-            "The root's priors as the network gave them, without the search's\n"
-            "Dirichlet noise (float32 [worlds, action_size], zero off the root's\n"
-            "actions; all zero until the roots are evaluated).")
+            "The root's priors as the network gave them, without the search's root\n"
+            "temperature and Dirichlet noise (float32 [worlds, action_size], zero off\n"
+            "the root's actions; all zero until the roots are evaluated).")
+        .def(
+            "root_search_priors",
+            [](const SearchPool& pool, std::int64_t id) {
+                auto* owned = new std::vector<float>(pool.root_search_priors(id));
+                nb::capsule deleter(owned, [](void* pointer) noexcept {
+                    delete static_cast<std::vector<float>*>(pointer);
+                });
+                const std::size_t actions = pool.action_size();
+                return nb::ndarray<nb::numpy, float, nb::ndim<2>>(
+                    owned->data(), {owned->size() / actions, actions}, deleter);
+            },
+            nb::arg("id"),
+            "The priors the root selects by in its current search: ``root_priors`` at\n"
+            "the root temperature with the Dirichlet noise mixed in (the same layout;\n"
+            "``root_priors`` themselves without either, and at a Gumbel root).")
+        .def(
+            "world_weights",
+            [](const SearchPool& pool, std::int64_t id) { return to_numpy(pool.world_weights(id)); },
+            nb::arg("id"),
+            "Each root world's share of the search, in ``root_priors``' order (float64\n"
+            "[worlds], summing to 1): a likely world's probability among the worlds\n"
+            "kept, a sampled world's share of the draws.")
+        .def(
+            "world_visits",
+            [](const SearchPool& pool, std::int64_t id) {
+                auto* owned = new std::vector<std::uint32_t>(pool.world_visits(id));
+                nb::capsule deleter(owned, [](void* pointer) noexcept {
+                    delete static_cast<std::vector<std::uint32_t>*>(pointer);
+                });
+                const std::size_t actions = pool.action_size();
+                return nb::ndarray<nb::numpy, std::uint32_t, nb::ndim<2>>(
+                    owned->data(), {owned->size() / actions, actions}, deleter);
+            },
+            nb::arg("id"),
+            "Root visits per root world (uint32 [worlds, action_size]): ``visits``\n"
+            "before the worlds are summed.")
         .def(
             "select", &SearchPool::select, nb::arg("id"), nb::arg("temperature") = 0.0,
             "The action index to play: most visits (PUCT) or the Sequential Halving\n"
@@ -357,17 +547,28 @@ void bind_search_pool(nb::module_& module) {
         .def(
             "reroot",
             [](SearchPool& pool, std::int64_t id, std::size_t action_index, std::optional<int> simulations,
-               std::optional<int> max_pending, std::optional<double> dirichlet_alpha) {
-                return pool.reroot(id, action_index, SearchOptions{simulations, max_pending, dirichlet_alpha});
+               std::optional<int> max_pending, std::optional<double> dirichlet_alpha,
+               std::optional<double> root_policy_temperature, std::optional<double> forced_playouts,
+               std::optional<RootSelection> root) {
+                return pool.reroot(
+                    id, action_index,
+                    SearchOptions{
+                        simulations, max_pending, dirichlet_alpha, root_policy_temperature, forced_playouts,
+                        root});
             },
             nb::arg("id"), nb::arg("action_index"), nb::kw_only(), nb::arg("simulations") = nb::none(),
             nb::arg("max_pending") = nb::none(), nb::arg("dirichlet_alpha") = nb::none(),
+            nb::arg("root_policy_temperature") = nb::none(), nb::arg("forced_playouts") = nb::none(),
+            nb::arg("root") = nb::none(),
             "``advance`` under a visit cap: the visits the new root already has\n"
             "(``visits(id).sum()``) count towards ``simulations``, so the search only\n"
             "tops the root up to them and is done at once when it has as many or more.\n"
-            "The three settings are the search's own from here on (None: the pool's\n"
-            "config), and a PUCT root with noise draws fresh Dirichlet noise. False\n"
-            "where ``advance`` is; ValueError on a Gumbel root.")
+            "The settings (``add``'s) are the search's own from here on (None: the\n"
+            "pool's config), and the new root starts from the network's priors: its\n"
+            "root temperature is applied to them and a root with noise draws fresh\n"
+            "Dirichlet noise. False where ``advance`` is. The search it starts has a\n"
+            "PUCT root: ValueError when ``root`` (None: the config's) is Gumbel. The\n"
+            "search before it may have had a Gumbel root (``add(root=...)``).")
         .def("remove", &SearchPool::remove, nb::arg("id"))
         .def("stats", &SearchPool::stats, nb::arg("id"));
 }

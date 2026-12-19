@@ -19,13 +19,19 @@ Army, terminal scoring, the CatanRL flat action table, and the pinned
 victory point target, discard limit, friendly robber, bank, development deck and
 pieces per player, e.g. the 5–6 player extension's bank of 24 per resource and
 34-card deck. The friendly robber is OpenHex's (and differs from Catanatron's):
-a tile is shielded when an opponent of the mover with at most 2 public victory
-points (buildings and awards, never hidden victory point cards) has a building
-on it; shielded tiles are illegal unless every tile but the robber's is
-shielded, when all are legal. A knight's robber is placed on the points before
-the knight's Largest Army award, as OpenHex places it with the knight (a seat
-the knight takes the award from keeps its 2 points for that robber move;
-`Game.largest_army_taken_from`). The 5–6 player special building phase is not implemented.
+a tile is shielded when any player with at most 2 public victory points
+(buildings and awards, never hidden victory point cards) has a building on it,
+the mover included, and the robber may not move to a shielded tile. There is
+no fallback: when every tile but the robber's is shielded, the robber stays
+and nobody is robbed. A 7 then owes no robber move (after the discards, which
+still happen, the roller plays on), and a knight is played without a robber
+prompt: it still leaves the hand, counts for Largest Army and uses the turn's
+development card. A knight's robber is judged on the points after the knight's
+Largest Army award (`Game.largest_army_taken_from`, which served the earlier
+rule, is kept but always unset). A roll the bank cannot pay in full is settled
+per resource as OpenHex does, in every game: when one player alone claims the
+resource it takes what the bank has left (however many buildings the claim
+comes from), and when several claim it nobody gets any. The 5–6 player special building phase is not implemented.
 
 The engine also includes a policy/value-guided stochastic PUCT implementation.
 It keeps cloned game states, tree traversal, exact dice/development-card/robber
@@ -110,6 +116,48 @@ winner's row, flags every row of its env terminal (a game cut off at the turn
 limit pays nothing and is flagged both terminal and truncated, since PufferLib
 learns from terminals only) and is replaced in the same step. `pop_stats()` returns
 episode aggregates. `tools/bench_vec_env.py` measures throughput.
+
+`cpp.VecEnv(..., chance_outcomes=True)` also records every chance event a
+step plays (a dice roll, a development card bought, a robber steal with a
+victim; the learner's own action and every forced or bot move after it) for a
+luck baseline. `chance_rows()` returns the last step's events as read-only
+NumPy views (valid until the next step): one row per distinct outcome with
+the engine's exact odds (`probability`, summing to 1 per `event`; outcomes
+that leave the same position are one row), `actual` flagging the outcome that
+happened, `observations` holding the position right after the outcome encoded
+like a training row for the seat to move there (`observer`), and `winner`
+set for an outcome that ends the game; per event `event_env`, `event_kind`
+(0 roll, 1 card, 2 steal) and `event_seat`. The game still draws its outcome
+from its own random stream, so recording changes no game. Events of a game
+the step finishes are kept; those of the game that starts in the same step
+are not. `chance_fraction` in (0, 1] records that share of the events, chosen
+by a hash of the game's seed and the event's number, not by its outcome.
+Recording costs about 9 µs per outcome row on one thread (a game copy, the
+replayed action and the encoding).
+
+`cpp.VecEnv(..., move_outcomes=True)` records, for the learner decision a
+step applies in a game with another learner seat, where every legal action of
+the seat leads, for a baseline over the mover's own sampling (the other
+seats' returns lose the value after the action played minus the
+policy-weighted mean over the legal actions). `move_rows()` returns the last
+step's moves as read-only views: per move `move_env` and `move_seat`; per
+legal action index one alternative (`alt_move`, `alt_action`, `alt_actual`
+for the one played, which is the move's last, `alt_source`); and the rows of
+each alternative's afterstate (`alternative`, `probability` summing to 1 per
+alternative, `observations`, `observer`, `winner`, as in `chance_rows()`). The
+afterstate is found without playing anything random: the outcomes of a chance
+action; else the position after the action and every forced move that
+follows it, up to a seat with more than one legal action (one row), the end
+of the game (one row: `winner`, or `observer` and `winner` both -1 for a game
+that ends without one, worth 0 to every seat) or a forced chance action (one
+row per distinct outcome). The action played spends no rows when the step
+itself met its afterstate: `alt_source` is the index in `chance_rows()` of
+the step's event at its chance node (the event's odds-weighted mean is the
+alternative's value), or -2 for the env's next learner decision in the same
+game (the env's new observation rows); -1 means the alternative's own rows
+(an event that was not recorded, or a bot about to choose). A game with one
+learner seat and an action given by `set_action` record nothing. It is
+independent of `chance_outcomes` and changes no game.
 
 For evaluation, `cpp.VecEnv(..., auto_reset=False)` is schedule mode: envs
 sit idle until `start_games([{"env": e, "map": ..., "game_seed": ...,
@@ -210,6 +258,24 @@ outcomes, monopolies and anything the worlds disagree on, and the caller then
 adds a new search from the real position with the updated tracker.
 Determinized roots offer exactly the real game's legal actions.
 
+`determinizations=N` samples N worlds (equal draws share a tree), deals the
+simulations between them in turn and pools the root visits.
+`world_choice=cpp.WorldChoice.LIKELY` takes the N most likely deals of the
+hidden cards instead: `likely_worlds(game, tracker)` lists every deal
+`sample_world` can draw with its exact probability, most likely first, and
+each of the N kept is searched by its probability among them
+(`world_weights(id)`). Every world's simulations stay within one of its
+share of those run so far, at a Gumbel root action by action, and the root's
+logits and value average the worlds by the same weights;
+`world_visits(id)` gives the root visits world by world. The worlds do not
+depend on the seed (it still shuffles each world's deck). Two-player positions
+always list (the other seat's resources are known; a handful of development
+cards have a few dozen deals); `add` raises `ValueError` ("likely worlds
+need ...") when a pool dealt over several seats has more than 65,536 deals.
+`advance` keeps the worlds and weights: what it accepts reveals nothing, so a
+new search would choose the same. It needs the move searched in every world,
+which a world with a small weight, and so few simulations, may not have done.
+
 A search can have its own budget, leaves per round and root noise instead of
 the pool's: `add(..., simulations=, max_pending=, dirichlet_alpha=)`, so
 searches of different sizes share a pool. `reroot(id, action, simulations=,
@@ -221,6 +287,43 @@ serve a game's consecutive searches of different budgets; a PUCT root with
 noise draws fresh Dirichlet noise at every root, and `root_priors(id)` returns
 the root's priors without it (the tree keeps the network's). `reroot` is for
 PUCT roots: Sequential Halving plans its visits from an empty root.
+
+Two `SearchConfig` settings say how a search with several leaves per round
+(`max_pending` > 1) treats the leaves awaiting evaluation; off (the
+defaults) the search is the one before they existed. A descent can reach
+such a leaf (a collision). At `collision_retries` 0 the search's round ends
+there, with the leaves it has. Above 0 the descent is given up and the next
+made at once: it leaves one visit on every node it went through, so the
+selections that led there find that line a visit less attractive, the round
+ends when it has its leaves or after more than `collision_retries`
+collisions in a row, and the visits are then taken back (a collision is no
+simulation: a search still makes exactly its budget, and its final counts
+hold none of them). Forced playouts then pass over a root action whose own
+evaluation is awaited. `exclude_inflight` keeps the visits in flight (the
+awaited leaves', and those of given-up descents) out of the value means:
+a node's mean, first-play urgency and a chance node's average read
+evaluated visits only, while exploration still divides by all visits; off,
+a visit in flight is a visit worth 0 to every seat until its value arrives.
+`SearchStats.collisions` counts the collisions of a search and
+`SearchStats.in_flight` the visits in flight (0 with nothing pending).
+
+Two more settings shape a PUCT root's exploration, in `SearchConfig` and per
+search (`add(..., root_policy_temperature=, forced_playouts=)`, `reroot`
+alike); a Gumbel root refuses both. `root_policy_temperature` T (1 = off)
+makes the root select by the network's priors raised to 1 / T and
+renormalized over its actions, before the noise is mixed in; every search
+applies it to the network's priors anew, so nothing compounds over re-rooted
+searches, `root_priors(id)` stays the network's and `root_search_priors(id)`
+gives the priors in use (after temperature and noise). `forced_playouts` k
+(0 = off; KataGo uses 2) makes the root select, before PUCT is asked, the
+visited action furthest below `sqrt(k * P * N)` visits, when one is below:
+`P` is the action's prior in use and `N` the visits of all the root's
+actions, both counts including leaves awaiting evaluation. As in KataGo only
+an action that already has a visit is forced: PUCT (and the noise) opens an
+unvisited one, as it would without forced playouts.
+Each root world forces on its own counts, and only the root does. The visits
+this adds are meant to be pruned from a policy target (KataGo's policy target
+pruning; `catanrl.train.alphazero.pruned_visits`).
 
 `SearchConfig(transpositions=True)` makes each world a graph: a position that
 another order of actions already reached (two roads built either way round,
@@ -282,6 +385,24 @@ Parity means matching legal actions, state transitions, terminal conditions,
 observations, rewards and flat action indices. Random streams differ across
 languages; replaying recorded outcomes must reproduce identical states. Map and
 in-game randomness use independent seeds.
+
+A game's state is plain data stored in place: the board keeps buildings,
+roads, the spots still open and each color's road networks in arrays and bit
+sets indexed by the map's node and edge slots, and a game keeps its seats,
+their pieces and the deck in fixed arrays (`InlineVector`). A copy of a board
+allocates nothing, and a copy of a game allocates only its list of playable
+actions, which is what a search does at every node. The sizes are limits: a
+board plays on at most 256 land nodes and 320 land edges (a hexagon of radius
+5 has 216 and 306) and holds at most 48 road networks; a seat has at most 32
+roads, 16 settlements and 16 cities, and a deck at most 64 cards
+(`validate_rules` refuses more). `board.buildings()` and `board.roads()` are
+views in ascending order of node and edge; `board.building_at(node)` reads
+one node.
+
+`build/cppanatron_trajectory_hash` plays random games over players, maps and
+rules and prints a hash per cell of everything each step shows (state, legal
+actions, road networks). A change to how state is kept has to print the same
+lines as the build before it.
 
 `cpp.build_info()` says how the loaded extension was built: the engine repo's
 git commit and whether tracked files were modified (recorded at every build;

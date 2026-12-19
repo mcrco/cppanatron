@@ -154,13 +154,15 @@ void bind_game(nb::module_& module) {
     nb::class_<BalancedDice>(
         module, "BalancedDice",
         "OpenHex's balanced dice between two rolls; all of it is public.\n\n"
-        "A 36-card deck of (die1, die2) pairs, refilled before a draw when at most 13\n"
-        "cards remain (only the deck resets). Total k weighs (cards of k left) *\n"
+        "A 36-card deck of (die1, die2) pairs, refilled before a draw when fewer than\n"
+        "13 cards remain (only the deck resets). Total k weighs (cards of k left) *\n"
         "max(0, 1 - 0.34 * its appearances among the last five totals); with two or\n"
         "more seats the 7's weight is multiplied by clamp(imbalance + streak, 0, 2):\n"
         "streak 0.4 per 7 in the current run of 7s, negative if the roller owns it;\n"
         "imbalance 1 + (1/n - share of the 7s the roller rolled) * n once the 7s so\n"
-        "far reach the n seats, else 1. The card is uniform within its total.\n"
+        "far reach the n seats, else 1. The run of 7s is one seat's: a 7 by its owner\n"
+        "extends it, a 7 by another seat starts a new run of 1, and other totals\n"
+        "leave it as it is. The card is uniform within its total.\n"
         "Seats index turn order; a roller of None applies no seven balancing.")
         .def(
             "__init__",
@@ -204,12 +206,14 @@ void bind_game(nb::module_& module) {
             nb::arg("streak_count") = 0,
             "``sevens``: 7s rolled per seat (one entry per seat). ``deck``: the (die1,\n"
             "die2) cards left (default all 36). ``recent``: the last five totals or\n"
-            "fewer, oldest first. ``streak_player``/``streak_count``: the seat owning\n"
-            "the current run of 7s and its length (None and 0 for none).")
+            "fewer, oldest first. ``streak_player``/``streak_count``: the seat that\n"
+            "rolled the latest 7 and how many it has rolled since another seat's last\n"
+            "(None and 0 before the first 7).")
         .def_static(
             "fresh", &BalancedDice::fresh, nb::arg("seats"),
             "The state at the start of the main phase: a full deck, no history.")
         .def_ro("seats", &BalancedDice::seats)
+        .def_ro("left", &BalancedDice::left, "Seats that left the game (see Game.leave).")
         .def_prop_ro(
             "deck", [](const BalancedDice& dice) { return cards_to_python(dice.deck); },
             "The cards left, as sorted (die1, die2) pairs (before any refill).")
@@ -319,13 +323,26 @@ void bind_game(nb::module_& module) {
     nb::class_<GameRules>(
         module, "GameRules",
         "Rule settings: scoring, discards, the robber, and the bank, deck and pieces.\n"
-        "Defaults are the base game's. Counts follow Resource and DevelopmentCard order.")
+        "Defaults are the base game's. Counts follow Resource and DevelopmentCard order.\n\n"
+        "``friendly_robber`` is OpenHex's: the robber may not move to a tile where any\n"
+        "player with at most 2 public victory points has a building, the mover\n"
+        "included. When that leaves no tile but the robber's own, the robber stays and\n"
+        "nobody is robbed: a 7 goes (after the discards) straight to the roller's\n"
+        "PLAY_TURN, and a knight is played with no MOVE_ROBBER prompt. A knight's\n"
+        "robber reads the points after the knight's Largest Army award.\n\n"
+        "``win_on_turn`` is OpenHex's too: only the seat whose turn it is wins (after\n"
+        "the initial placement); a seat that reaches the points on another's turn wins\n"
+        "when its turn comes. So is ``openhex_roads``: a road may end at an\n"
+        "opponent's building as well as start at one, and Longest Road is decided again\n"
+        "after each road and settlement (the one longest road of five or more; on a tie\n"
+        "the holder if it is one of the tied, nobody otherwise), where Catanatron gives a\n"
+        "cut award to the first longest road, even below five.")
         .def(
             "__init__",
             [](GameRules* self, int vps_to_win, int discard_limit, bool friendly_robber,
                const std::array<int, 5>& resource_bank, const std::array<int, 5>& development_deck,
                int roads_per_player, int settlements_per_player, int cities_per_player,
-               DiceMode dice_mode) {
+               DiceMode dice_mode, bool win_on_turn, bool openhex_roads) {
                 GameRules rules;
                 rules.victory_points_to_win = vps_to_win;
                 rules.discard_limit = discard_limit;
@@ -336,6 +353,8 @@ void bind_game(nb::module_& module) {
                 rules.settlements_per_player = settlements_per_player;
                 rules.cities_per_player = cities_per_player;
                 rules.dice_mode = dice_mode;
+                rules.win_on_turn = win_on_turn;
+                rules.openhex_roads = openhex_roads;
                 validate_rules(rules);
                 new (self) GameRules(rules);
             },
@@ -347,13 +366,17 @@ void bind_game(nb::module_& module) {
             nb::arg("roads_per_player") = defaults.roads_per_player,
             nb::arg("settlements_per_player") = defaults.settlements_per_player,
             nb::arg("cities_per_player") = defaults.cities_per_player,
-            nb::arg("dice_mode") = defaults.dice_mode)
+            nb::arg("dice_mode") = defaults.dice_mode,
+            nb::arg("win_on_turn") = defaults.win_on_turn,
+            nb::arg("openhex_roads") = defaults.openhex_roads)
         .def_ro("vps_to_win", &GameRules::victory_points_to_win)
         .def_ro("discard_limit", &GameRules::discard_limit)
         .def_ro("friendly_robber", &GameRules::friendly_robber)
         .def_prop_ro(
             "resource_bank", [](const GameRules& rules) { return to_tuple(rules.resource_bank); },
-            "Starting bank ordered WOOD, BRICK, SHEEP, WHEAT, ORE.")
+            "Starting bank ordered WOOD, BRICK, SHEEP, WHEAT, ORE. A roll the bank cannot\n"
+            "pay in full is settled per resource: a player claiming it alone takes what is\n"
+            "left, several claimants get nothing (OpenHex's rule).")
         .def_prop_ro(
             "development_deck",
             [](const GameRules& rules) { return to_tuple(rules.development_deck); },
@@ -362,6 +385,8 @@ void bind_game(nb::module_& module) {
         .def_ro("settlements_per_player", &GameRules::settlements_per_player)
         .def_ro("cities_per_player", &GameRules::cities_per_player)
         .def_ro("dice_mode", &GameRules::dice_mode)
+        .def_ro("win_on_turn", &GameRules::win_on_turn)
+        .def_ro("openhex_roads", &GameRules::openhex_roads)
         .def(
             "__eq__", [](const GameRules& lhs, const GameRules& rhs) { return lhs == rhs; },
             nb::is_operator())
@@ -370,13 +395,15 @@ void bind_game(nb::module_& module) {
             return nb::str(
                        "GameRules(vps_to_win={}, discard_limit={}, friendly_robber={}, "
                        "resource_bank={}, development_deck={}, roads_per_player={}, "
-                       "settlements_per_player={}, cities_per_player={}{})")
+                       "settlements_per_player={}, cities_per_player={}{}{}{})")
                 .format(
                     rules.victory_points_to_win, rules.discard_limit, rules.friendly_robber,
                     to_tuple(rules.resource_bank), to_tuple(rules.development_deck),
                     rules.roads_per_player, rules.settlements_per_player,
                     rules.cities_per_player,
-                    rules.dice_mode == DiceMode::random ? "" : ", dice_mode=BALANCED");
+                    rules.dice_mode == DiceMode::random ? "" : ", dice_mode=BALANCED",
+                    rules.win_on_turn ? ", win_on_turn=True" : "",
+                    rules.openhex_roads ? ", openhex_roads=True" : "");
         });
 
     nb::class_<HiddenHand>(
@@ -588,8 +615,11 @@ void bind_game(nb::module_& module) {
                 return to_tuple(p.state.development_card_owned_at_start);
             },
             "Whether each playable card type was held at the start of the turn.")
-        .def_prop_ro("settlements", [](const PlayerSnapshot& p) { return p.state.settlements; })
-        .def_prop_ro("cities", [](const PlayerSnapshot& p) { return p.state.cities; })
+        .def_prop_ro(
+            "settlements",
+            [](const PlayerSnapshot& p) { return std::vector<int>(p.state.settlements); })
+        .def_prop_ro(
+            "cities", [](const PlayerSnapshot& p) { return std::vector<int>(p.state.cities); })
         .def_prop_ro(
             "roads",
             [](const PlayerSnapshot& p) {
@@ -656,12 +686,14 @@ void bind_game(nb::module_& module) {
             "``vps_to_win`` (10) as overrides.")
         .def("__repr__", [](const Game& game) {
             return nb::str("Game(colors={!r}, current_color={!r}, current_prompt={!r}, num_turns={})")
-                .format(game.colors(), game.current_color(), game.current_prompt(), game.num_turns());
+                .format(
+                    std::vector<Color>(game.colors()), game.current_color(), game.current_prompt(),
+                    game.num_turns());
         })
         .def("copy", [](const Game& game) { return Game(game); })
         .def("__copy__", [](const Game& game) { return Game(game); })
         .def("__deepcopy__", [](const Game& game, nb::handle) { return Game(game); }, nb::arg("memo"))
-        .def_prop_ro("colors", &Game::colors, nb::rv_policy::copy)
+        .def_prop_ro("colors", [](const Game& game) { return std::vector<Color>(game.colors()); })
         .def_prop_ro("num_players", [](const Game& game) { return game.colors().size(); })
         .def_prop_ro("current_color", &Game::current_color)
         .def_prop_ro("current_player_index", &Game::current_player_index)
@@ -681,9 +713,8 @@ void bind_game(nb::module_& module) {
         .def_prop_ro("friendly_robber", &Game::friendly_robber)
         .def_prop_ro(
             "largest_army_taken_from", &Game::largest_army_taken_from,
-            "Under the friendly robber, at the robber prompt of a knight that took\n"
-            "Largest Army: the seat it took it from, shielded on its points before\n"
-            "the award (OpenHex places a knight's robber first). None otherwise.")
+            "Always None: no longer part of the rules (the friendly robber reads the\n"
+            "points after a knight's Largest Army award). Kept so callers keep loading.")
         .def_prop_ro("rules", &Game::rules, nb::rv_policy::copy)
         .def_prop_ro("dice_mode", &Game::dice_mode)
         .def_prop_ro(
@@ -739,6 +770,44 @@ void bind_game(nb::module_& module) {
                 return game.remaining_discards(resolve_color(game, player));
             },
             nb::arg("player"))
+        .def(
+            "leave",
+            [](Game& game, const PlayerRef& player, nb::object robber) {
+                game.leave(
+                    resolve_color(game, player),
+                    robber.is_none() ? std::nullopt
+                                     : std::optional<Coordinate>(coordinate_from_python(robber)));
+            },
+            nb::arg("player"), nb::arg("robber") = nb::none(),
+            "``player`` leaves the game (OpenHex's leaveGame) while at least two other\n"
+            "seats play on: its resource cards go back to the bank, its buildings stay\n"
+            "but produce nothing, it takes no more turns and cannot win. Longest Road\n"
+            "and Largest Army are decided again among the seats in play if it held them\n"
+            "or nobody did (a tie awards nobody). A discard it owed is dropped; its\n"
+            "turn, if it was its turn, ends at once, or after the discards its 7 left\n"
+            "the others owing (with no robber move). ``robber``: the tile it had moved\n"
+            "the robber to before leaving, the steal not made (only for the seat that is\n"
+            "to move the robber). Raises ValueError for a seat that already left, a\n"
+            "finished game, only two seats playing, or a ``robber`` it is not to move.")
+        .def(
+            "points_short_of_win",
+            [](const Game& game, const PlayerRef& player) {
+                const Color color = resolve_color(game, player);
+                const auto& colors = game.colors();
+                return game.points_short_of_win(static_cast<int>(
+                    std::find(colors.begin(), colors.end(), color) - colors.begin()));
+            },
+            nb::arg("player"),
+            "The public points that cap ``player``'s hidden victory point cards in a game\n"
+            "in progress: its own, or 0 for a seat that could not win now whatever it\n"
+            "holds (``GameRules.win_on_turn`` off its turn, or a seat that left).")
+        .def(
+            "has_left",
+            [](const Game& game, const PlayerRef& player) {
+                return game.has_left(resolve_color(game, player));
+            },
+            nb::arg("player"), "Whether ``player`` left the game (see ``leave``).")
+        .def_prop_ro("colors_in_play", &Game::colors_in_play, "The seats still playing, in turn order.")
         .def(
             "execute",
             [](Game& game, const Action& action, std::optional<std::array<int, 2>> dice,
@@ -824,7 +893,8 @@ void bind_game(nb::module_& module) {
             "``current_player``'s turn, before or after the roll, at ``prompt``:\n"
             "PLAY_TURN (``free_roads`` 1 or 2 while a road building card is played),\n"
             "DISCARD (``acting_player`` is the first seat, in seat order, with\n"
-            "``discards`` left), MOVE_ROBBER (after a 7 or a knight), or the initial\n"
+            "``discards`` left), MOVE_ROBBER (after a 7 or a knight; refused when the\n"
+            "friendly robber shields every tile but the robber's), or the initial\n"
             "placement (BUILD_INITIAL_SETTLEMENT/ROAD, its progress read from the\n"
             "pieces in snake order, each seat's newest settlement last).\n"
             "``longest_road_length`` is the length Longest Road was won with\n"
@@ -833,9 +903,9 @@ void bind_game(nb::module_& module) {
             "declared during the initial placement, its deck is refilled when the main\n"
             "phase starts, as OpenHex does).\n"
             "``largest_army_taken_from`` (friendly robber, MOVE_ROBBER after a knight\n"
-            "that took Largest Army) is the seat it took it from; see\n"
-            "Game.largest_army_taken_from. Raises ValueError for positions the rules\n"
-            "cannot produce.")
+            "that took Largest Army: the seat it took it from) is no longer part of the\n"
+            "rules: it is checked as before, so saved positions load, and then ignored.\n"
+            "Raises ValueError for positions the rules cannot produce.")
         .def(
             "determinize_development_cards",
             [](Game& game, const PlayerRef& player, const std::array<int, 5>& cards,

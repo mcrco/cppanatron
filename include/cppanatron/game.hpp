@@ -10,6 +10,7 @@
 #include "cppanatron/action.hpp"
 #include "cppanatron/board.hpp"
 #include "cppanatron/dice.hpp"
+#include "cppanatron/inline_vector.hpp"
 #include "cppanatron/rules.hpp"
 #include "cppanatron/setup.hpp"
 
@@ -30,9 +31,10 @@ struct PlayerState {
     std::array<int, 5> development_cards{};
     std::array<int, 5> played_development_cards{};
     std::array<bool, 4> development_card_owned_at_start{};
-    std::vector<int> settlements;
-    std::vector<int> cities;
-    std::vector<Edge> roads;
+    /** Its pieces on the board, each list in the order they were built. */
+    InlineVector<int, kMaxSettlementsPerPlayer> settlements;
+    InlineVector<int, kMaxCitiesPerPlayer> cities;
+    InlineVector<Edge, kMaxRoadsPerPlayer> roads;
     int last_knight_completed_turn{-1};
     int last_development_card_bought_completed_turn{-1};
 
@@ -52,6 +54,13 @@ struct HiddenHand {
     std::array<bool, 4> development_card_owned_at_start{};
 };
 
+/** The colors of a game's seats, in seating order. */
+using SeatColors = InlineVector<Color, 6>;
+
+/**
+ * A game of Catan. Its state is plain data stored in place (see Board): a
+ * copy allocates nothing but its list of playable actions.
+ */
 class Game {
 public:
     /** A base-game game; GameRules sets everything else to the base game's. */
@@ -85,8 +94,8 @@ public:
         const GameRules& rules = {});
 
     [[nodiscard]] const Board& board() const noexcept { return board_; }
-    [[nodiscard]] const std::vector<Color>& colors() const noexcept { return colors_; }
-    [[nodiscard]] const std::vector<PlayerState>& players() const noexcept {
+    [[nodiscard]] const SeatColors& colors() const noexcept { return colors_; }
+    [[nodiscard]] const InlineVector<PlayerState, 6>& players() const noexcept {
         return players_;
     }
     [[nodiscard]] const PlayerState& player(Color color) const;
@@ -119,24 +128,52 @@ public:
     [[nodiscard]] std::size_t development_cards_remaining() const noexcept {
         return development_deck_.size();
     }
-    [[nodiscard]] const std::vector<DevelopmentCard>& development_deck() const noexcept {
+    [[nodiscard]] const InlineVector<DevelopmentCard, kMaxDevelopmentCards>& development_deck()
+        const noexcept {
         return development_deck_;
     }
     [[nodiscard]] const std::vector<Action>& playable_actions() const noexcept {
         return playable_actions_;
     }
     [[nodiscard]] std::optional<Color> winning_color() const;
+    /**
+     * The public points that say something about `seat`'s hidden victory
+     * point cards in a game in progress: its own (it has not won, so its
+     * cards are fewer than the points it lacks), or 0 for a seat that could
+     * not win now whatever it holds (GameRules::win_on_turn off its turn, or
+     * a seat that left).
+     */
+    [[nodiscard]] int points_short_of_win(int seat) const;
+    /** Whether `color` left the game (see leave). */
+    [[nodiscard]] bool has_left(Color color) const;
+    /** The seats still playing, in turn order. */
+    [[nodiscard]] std::vector<Color> colors_in_play() const;
     [[nodiscard]] int victory_points_to_win() const noexcept {
         return victory_points_to_win_;
     }
     [[nodiscard]] int discard_limit() const noexcept { return discard_limit_; }
+    /**
+     * Whether OpenHex's friendly robber is on. A tile is then shielded when
+     * any player with at most 2 public points (buildings and awards, never
+     * hidden victory point cards) has a building on it, the mover included,
+     * and the robber may not move to a shielded tile. There is no fallback:
+     * when every tile but the robber's is shielded the robber stays and
+     * nobody is robbed. A roll of 7 then owes no robber move (after the
+     * discards, which still happen, the prompt is the roller's play_turn),
+     * and a knight is played without a robber prompt (it leaves the hand,
+     * counts for Largest Army and uses the turn's development card). A
+     * knight's robber is judged on the points after the knight's Largest
+     * Army award, like any other: the shields always read the current
+     * public points, so the legal set holds no hidden information.
+     */
     [[nodiscard]] bool friendly_robber() const noexcept { return friendly_robber_; }
     /**
-     * Under the friendly robber, at the robber prompt of a knight that took
-     * Largest Army from another seat: that seat (unset otherwise, and once the
-     * robber has moved). OpenHex places a knight's robber before it awards
-     * Largest Army, so that seat's tiles are shielded on its points before
-     * the award (2 more than it shows now).
+     * No longer part of the rules: play never sets it, and nothing reads it.
+     * OpenHex used to judge a knight's robber on the points before the
+     * knight's Largest Army award, and this named the seat the knight took
+     * the award from, whose tiles counted 2 more points. The shields now read
+     * the points after the award. Always unset, also after apply_setup with
+     * GameSetup::largest_army_taken_from (accepted so saved positions load).
      */
     [[nodiscard]] std::optional<int> largest_army_taken_from() const noexcept {
         return largest_army_taken_from_;
@@ -224,8 +261,41 @@ public:
         std::optional<DevelopmentCard> replay_development_card = std::nullopt,
         std::optional<Resource> replay_stolen_resource = std::nullopt);
 
+    /**
+     * `color` leaves the game (OpenHex's leaveGame, the server's move for a
+     * seat that missed three deadlines in a row), while at least two other
+     * seats play on. Its resource cards go back to the bank; its buildings
+     * and roads stay but produce nothing; it takes no more turns, is offered
+     * no trades and cannot win. Longest Road and Largest Army are decided
+     * again among the seats in play if it held them or nobody did (a tie
+     * leaves the award with nobody). A discard it owed is dropped, and its
+     * turn, if it was its turn, ends: at once (during the initial placement
+     * the next seat places), or once the others have made the discards its 7
+     * left them owing, with no robber move. A trade being resolved is
+     * cancelled. Balanced dice share the sevens among the seats in play.
+     *
+     * `robber`: the tile it had moved the robber to before leaving, the
+     * steal not made (OpenHex moves the robber and steals in two steps; here
+     * they are one action). Only for the seat that is to move the robber.
+     *
+     * Throws std::invalid_argument for a seat that already left, in a
+     * finished game, with only two seats playing, or for a `robber` the
+     * seat is not to move.
+     */
+    void leave(Color color, std::optional<Coordinate> robber = std::nullopt);
+
 private:
     [[nodiscard]] int player_index(Color color) const;
+    [[nodiscard]] bool in_play(int index) const noexcept {
+        return !left_[static_cast<std::size_t>(index)];
+    }
+    [[nodiscard]] bool anyone_left() const noexcept;
+    /** The initial placement's next slot (snake order) of a seat in play, or the main phase. */
+    void advance_setup_past_left();
+    /** After the last discard of a 7: the robber prompt, or the end of the turn of a roller that left. */
+    void finish_discards();
+    /** The turn of `index` ends and the next seat in play is to roll. */
+    void end_turn_of(int index);
     [[nodiscard]] std::vector<Action> generate_playable_actions() const;
     void apply_build_settlement(const Action& action);
     void apply_build_road(const Action& action);
@@ -239,6 +309,12 @@ private:
         const Action& action,
         std::optional<Resource> replay_stolen_resource);
     void apply_play_knight(const Action& action);
+    /** Friendly robber: whether a player with at most 2 public points has a building on `tile`. */
+    [[nodiscard]] bool robber_tile_shielded(const Tile& tile) const;
+    /** Whether the robber has a tile to go to: always, unless the friendly robber shields them all. */
+    [[nodiscard]] bool robber_can_move() const;
+    /** After a 7's discards or a knight: the robber prompt, or play_turn when the robber cannot move. */
+    void prompt_robber_move();
     void apply_play_year_of_plenty(const Action& action);
     void apply_play_monopoly(const Action& action);
     void apply_play_road_building(const Action& action);
@@ -262,8 +338,8 @@ private:
     void reset_trading_state();
     void pay(Color color, const std::array<int, 5>& cost);
 
-    std::vector<Color> colors_;
-    std::vector<PlayerState> players_;
+    SeatColors colors_;
+    InlineVector<PlayerState, 6> players_;
     Board board_;
     std::mt19937_64 random_;
     GameRules rules_;
@@ -273,7 +349,7 @@ private:
     bool friendly_robber_{};
     int victory_points_to_win_{};
     std::array<int, 5> resource_bank_{19, 19, 19, 19, 19};
-    std::vector<DevelopmentCard> development_deck_;
+    InlineVector<DevelopmentCard, kMaxDevelopmentCards> development_deck_;
     int current_player_index_{};
     int current_turn_index_{};
     int num_turns_{};
@@ -287,8 +363,10 @@ private:
     int free_roads_available_{};
     bool is_resolving_trade_{};
     DomesticTrade current_trade_{};
-    std::vector<bool> acceptees_;
-    std::vector<int> discard_counts_;
+    InlineVector<bool, 6> acceptees_;
+    InlineVector<int, 6> discard_counts_;
+    /** Seats that left the game (leave). */
+    std::array<bool, 6> left_{};
     std::vector<Action> playable_actions_;
 };
 

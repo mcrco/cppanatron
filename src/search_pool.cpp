@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <limits>
@@ -304,6 +306,14 @@ struct Tree {
     std::vector<Node> nodes;
     std::vector<TreeEdge> edges;
     /**
+     * Per node, how many of its visits are still in flight: of leaves
+     * awaiting evaluation and of descents that ran into one
+     * (SearchConfig::exclude_inflight; empty when the option is off, and
+     * shorter than `nodes` where no node beyond has had any). All zero
+     * whenever the search has nothing pending.
+     */
+    std::vector<std::uint32_t> inflight;
+    /**
      * Decision and terminal nodes at depth two or more by fingerprint, so a
      * position another order of actions reaches again is searched once
      * (SearchConfig::transpositions). Empty when the option is off.
@@ -354,6 +364,7 @@ std::uint64_t outcome_fingerprint(const Game& game) {
         }
         mix(static_cast<std::uint64_t>(dice.streak_player + 1));
         mix(static_cast<std::uint64_t>(dice.streak_count));
+        mix(static_cast<std::uint64_t>(dice.left));
     }
     return hash;
 }
@@ -423,6 +434,11 @@ struct GumbelRoot {
     std::vector<double> logits;
     std::vector<double> noise;
     std::vector<std::uint32_t> own_visits;
+    /**
+     * Likely worlds: the simulations each root edge has started in each
+     * world (edge after edge), by which the edge's next world is chosen.
+     */
+    std::vector<std::uint32_t> dealt;
     double root_value{};
     std::vector<std::pair<int, int>> phases;
     int phase{-1};
@@ -446,14 +462,26 @@ struct Search {
     std::vector<Tree> worlds;
     /** World of each simulation, cyclically; merged samples appear repeatedly. */
     std::vector<std::uint32_t> schedule;
+    /**
+     * Likely worlds (WorldChoice::likely): each world's probability among
+     * the worlds, which is its share of the simulations in place of the
+     * schedule. Empty otherwise.
+     */
+    std::vector<double> weights;
+    /** Likely worlds at a PUCT root: the simulations started in each world. */
+    std::vector<std::uint32_t> dealt;
     int budget{};
     /** The search's own settings (SearchOptions over the pool's config). */
     int cap{};
     int max_pending{};
     double dirichlet_alpha{};
+    double root_policy_temperature{};
+    double forced_playouts{};
+    RootSelection root{RootSelection::puct};
     /**
-     * Each world's root priors as they were before Dirichlet noise was mixed
-     * into the edges; empty while the edges are as the network gave them.
+     * Each world's root priors as they were before the root temperature and
+     * the Dirichlet noise changed the edges; empty while the edges are as
+     * the network gave them.
      */
     std::vector<std::vector<float>> clean_priors;
     int started{};
@@ -475,7 +503,52 @@ struct Search {
     std::uint64_t roll_depth_sum{};
     std::uint64_t ply_depth_sum{};
     std::uint64_t choice_depth_sum{};
+    /** Descents that reached a leaf awaiting its evaluation. */
+    std::uint64_t collisions{};
 };
+
+/**
+ * The world of the next simulation when worlds take simulations in
+ * proportion to `weights` and have had `dealt` of them so far. Earliest
+ * deadline first over the worlds whose next simulation is due: with weight p
+ * a world's k-th simulation belongs in slots floor((k - 1) / p) to
+ * ceil(k / p) - 1, and taking the due one that ends soonest keeps every
+ * world, after any number of simulations t, within one of p * t (the weights
+ * sum to 1, so one simulation per slot is always enough). Ties go to the
+ * first, most likely, world. Counts that left the pattern (visits carried by
+ * a reroot, withdrawn leaves) are pulled back to it: when no world is due,
+ * the one furthest behind its share goes.
+ */
+std::uint32_t next_world(std::span<const double> weights, std::span<const std::uint32_t> dealt) {
+    // Slack for the rounding of a quotient that is a whole number.
+    constexpr double kSlack = 1e-9;
+    const double slot = static_cast<double>(std::accumulate(dealt.begin(), dealt.end(), std::uint64_t{0}));
+    std::uint32_t best = kNone;
+    double best_deadline = std::numeric_limits<double>::infinity();
+    for (std::uint32_t w = 0; w < weights.size(); ++w) {
+        if (std::floor(dealt[w] / weights[w] + kSlack) > slot) {
+            continue;
+        }
+        const double deadline = std::ceil((dealt[w] + 1.0) / weights[w] - kSlack);
+        if (deadline < best_deadline) {
+            best_deadline = deadline;
+            best = w;
+        }
+    }
+    if (best != kNone) {
+        return best;
+    }
+    best = 0;
+    double most_behind = -std::numeric_limits<double>::infinity();
+    for (std::uint32_t w = 0; w < weights.size(); ++w) {
+        const double behind = weights[w] * (slot + 1.0) - dealt[w];
+        if (behind > most_behind) {
+            most_behind = behind;
+            best = w;
+        }
+    }
+    return best;
+}
 
 /** ``(actions kept, simulations)`` per Sequential Halving phase, as mctx. */
 std::vector<std::pair<int, int>> halving_phases(int considered, int simulations) {
@@ -584,6 +657,13 @@ struct SearchPool::Impl {
         if (config.determinizations < 0 || config.threads < 0) {
             throw std::invalid_argument("determinizations and threads must be non-negative");
         }
+        if (config.free_backlog < 0) {
+            throw std::invalid_argument("free_backlog must be non-negative");
+        }
+        if (config.world_choice == WorldChoice::likely && config.determinizations < 1) {
+            throw std::invalid_argument(
+                "likely worlds need determinizations: how many of the most likely worlds to search");
+        }
         if (config.gumbel_considered < 1 || !(config.gumbel_scale >= 0.0) ||
             !(config.gumbel_c_visit >= 0.0) || !(config.gumbel_c_scale >= 0.0)) {
             throw std::invalid_argument("invalid Gumbel settings");
@@ -594,6 +674,10 @@ struct SearchPool::Impl {
         if (!std::isfinite(config.fpu_value) || !std::isfinite(config.fpu_reduction)) {
             throw std::invalid_argument("first-play urgency settings must be finite");
         }
+        check_root(config.root_policy_temperature, config.forced_playouts, config.root);
+        if (config.collision_retries < 0) {
+            throw std::invalid_argument("collision_retries must be non-negative");
+        }
         if (codec->size() >= kNone) {
             throw std::invalid_argument("action space is too large");
         }
@@ -603,8 +687,23 @@ struct SearchPool::Impl {
         workers = std::make_unique<WorkerPool>(threads);
     }
 
+    /** Refuse a root temperature or forced playouts no root can run with, and either at a Gumbel root. */
+    void check_root(double temperature, double forced, RootSelection root) const {
+        if (!std::isfinite(temperature) || temperature <= 0.0) {
+            throw std::invalid_argument("root policy temperature must be finite and positive");
+        }
+        if (!std::isfinite(forced) || forced < 0.0) {
+            throw std::invalid_argument("forced playouts must be finite and non-negative");
+        }
+        if (root != RootSelection::puct && (temperature != 1.0 || forced != 0.0)) {
+            throw std::invalid_argument(
+                "root policy temperature and forced playouts shape a PUCT root's selection; "
+                "Sequential Halving plans a Gumbel root's visits itself");
+        }
+    }
+
     /** Refuse settings a search cannot run with (as the constructor does). */
-    static void check(const SearchOptions& options) {
+    void check(const SearchOptions& options) const {
         if ((options.simulations.has_value() && *options.simulations < 1) ||
             (options.max_pending.has_value() && *options.max_pending < 1)) {
             throw std::invalid_argument("simulations and max_pending must be positive");
@@ -612,6 +711,9 @@ struct SearchPool::Impl {
         if (options.dirichlet_alpha.has_value() && !std::isfinite(*options.dirichlet_alpha)) {
             throw std::invalid_argument("Dirichlet alpha must be finite");
         }
+        check_root(
+            options.root_policy_temperature.value_or(config.root_policy_temperature),
+            options.forced_playouts.value_or(config.forced_playouts), options.root.value_or(config.root));
     }
 
     /** Give a search its settings: the options, else the pool's. */
@@ -619,6 +721,10 @@ struct SearchPool::Impl {
         search.cap = options.simulations.value_or(config.simulations);
         search.max_pending = options.max_pending.value_or(config.max_pending);
         search.dirichlet_alpha = options.dirichlet_alpha.value_or(config.dirichlet_alpha);
+        search.root_policy_temperature =
+            options.root_policy_temperature.value_or(config.root_policy_temperature);
+        search.forced_playouts = options.forced_playouts.value_or(config.forced_playouts);
+        search.root = options.root.value_or(config.root);
     }
 
     std::shared_ptr<const ActionCodec> codec;
@@ -632,7 +738,43 @@ struct SearchPool::Impl {
         Leaf leaf;
     };
     std::vector<Row> batch;
+    std::shared_ptr<EvalCache> cache;
+    /**
+     * With a cache, where each leaf of `batch` gets its outputs from: the
+     * rows written for the network are fewer than the leaves.
+     */
+    struct Round {
+        /** The cache's generation when the round was collected. */
+        std::uint32_t generation{};
+        /** The first of the round's use stamps for the cache's entries, one per leaf. */
+        std::uint64_t stamp{};
+        /** Per leaf: its row's key. */
+        std::vector<EvalCache::Key> keys;
+        /** Per leaf: the written row with its outputs, or kNone: `outputs` has them, from the cache. */
+        std::vector<std::uint32_t> source;
+        /** Per written row: the leaf it was encoded for. */
+        std::vector<std::uint32_t> rows;
+        /** Leaves answered from the cache, and by an earlier leaf's row. */
+        std::size_t held{};
+        std::size_t repeats{};
+        /** Per leaf: its encoded row, and its outputs (logits, then values) if the cache had them. */
+        std::vector<float> encoded;
+        std::vector<float> outputs;
+        /** Open addressing over the round's keys: the first leaf with each. */
+        std::vector<std::uint32_t> index;
+    };
+    Round round;
     std::unique_ptr<WorkerPool> workers;
+    /** A discarded tree (see discard), waiting for the thread that ran its search to free it. */
+    struct Removed {
+        Tree tree;
+        std::size_t lane{};
+        /** Its games' map, held here so that no worker thread drops a map's last reference. */
+        std::shared_ptr<const CatanMap> map;
+    };
+    std::vector<Removed> removed;
+    /** Tree nodes in `removed`: never above config.free_backlog. */
+    std::size_t removed_nodes{};
 
     // ---------------------------------------------------------------- lookup
 
@@ -642,6 +784,67 @@ struct SearchPool::Impl {
             throw std::out_of_range("no search with this id");
         }
         return *it->second;
+    }
+
+    // --------------------------------------------------------------- removal
+
+    /**
+     * Leave trees the pool will not read again to free_removed: those of a
+     * search being removed, or what advance cut away (`nodes`: the tree
+     * nodes they still own, on `lane`). A tree owns its nodes and games
+     * outright and a game shares nothing but its immutable map, `map`. With
+     * more nodes than config.free_backlog, or in a pool of one thread, the
+     * trees stay where they are, for the caller to free.
+     */
+    void discard(
+        std::vector<Tree>& trees, std::size_t nodes, std::size_t lane, const std::shared_ptr<const CatanMap>& map) {
+        const auto limit = static_cast<std::size_t>(config.free_backlog);
+        if (nodes == 0 || nodes > limit || workers->threads() == 1) {
+            return;
+        }
+        if (nodes > limit - removed_nodes) {
+            free_removed();
+        }
+        // Room first: if it cannot be had, no tree has moved.
+        removed.reserve(removed.size() + trees.size());
+        for (Tree& tree : trees) {
+            removed.push_back({std::move(tree), lane, map});
+        }
+        removed_nodes += nodes;
+    }
+
+    /** The trees of a search about to be removed. */
+    void discard(Search& search) {
+        std::size_t nodes = 0;
+        for (const Tree& tree : search.worlds) {
+            nodes += tree.nodes.size();
+        }
+        if (nodes > 0) {
+            // A root keeps its game (release_games spares it).
+            const std::unique_ptr<Game>& root = search.worlds.front().nodes.front().game;
+            discard(search.worlds, nodes, search.lane, root ? root->board().shared_map() : nullptr);
+        }
+    }
+
+    /**
+     * Free the discarded trees, each on the thread that ran its search and so
+     * allocated its games: the threads free side by side, every allocator
+     * arena used by its own thread. Only between loops: a thread of its own
+     * freeing them in the background, beside the searching, more than
+     * doubled the time the searching took (every free contends for the arena
+     * its search's thread is allocating from), far more than remove saved.
+     */
+    void free_removed() {
+        if (removed.empty()) {
+            return;
+        }
+        std::vector<std::size_t> lanes(removed.size());
+        for (std::size_t i = 0; i < removed.size(); ++i) {
+            lanes[i] = removed[i].lane;
+        }
+        workers->run(removed.size(), [&](std::size_t i) { removed[i].tree = Tree{}; }, &lanes);
+        removed.clear();
+        removed_nodes = 0;
     }
 
     // ------------------------------------------------------------ tree nodes
@@ -867,28 +1070,55 @@ struct SearchPool::Impl {
     }
 
     /**
+     * The visits of a node that have a value behind them: all of them, or
+     * with SearchConfig::exclude_inflight all but those in flight.
+     */
+    static std::uint32_t valued(const Tree& tree, std::uint32_t node) {
+        const std::uint32_t visits = tree.nodes[node].visits;
+        return node < tree.inflight.size() ? visits - tree.inflight[node] : visits;
+    }
+
+    /** A node's mean value for `seat` over its valued visits, of which it has some. */
+    static double mean(const Tree& tree, std::uint32_t node, int seat) {
+        return tree.nodes[node].value_sum[static_cast<std::size_t>(seat)] / valued(tree, node);
+    }
+
+    /** Count (or take back) one in-flight visit of every node of `path`. */
+    void fly(Tree& tree, std::span<const std::uint32_t> path, bool add) const {
+        if (!config.exclude_inflight) {
+            return;
+        }
+        for (const std::uint32_t n : path) {
+            if (n >= tree.inflight.size()) {
+                tree.inflight.resize(tree.nodes.size(), 0);
+            }
+            tree.inflight[n] += add ? 1U : ~0U;
+        }
+    }
+
+    /**
      * A child's value for `seat`; chance children average their visited
      * outcomes, renormalized over the visited probability. nullopt if unvisited.
      */
     static std::optional<double> child_value(const Tree& tree, std::uint32_t child, int seat) {
-        if (child == kNone || tree.nodes[child].visits == 0) {
+        if (child == kNone || valued(tree, child) == 0) {
             return std::nullopt;
         }
         const Node& node = tree.nodes[child];
         if (node.kind != NodeKind::chance) {
-            return mean(node, seat);
+            return mean(tree, child, seat);
         }
         double weight = 0.0;
         double value = 0.0;
         for (std::uint32_t e = node.first_edge; e < node.first_edge + node.num_edges; ++e) {
             const std::uint32_t outcome = tree.edges[e].child;
-            if (outcome != kNone && tree.nodes[outcome].visits > 0) {
+            if (outcome != kNone && valued(tree, outcome) > 0) {
                 weight += tree.edges[e].prior;
-                value += tree.edges[e].prior * mean(tree.nodes[outcome], seat);
+                value += tree.edges[e].prior * mean(tree, outcome, seat);
             }
         }
         if (weight <= kTiny) {
-            return mean(node, seat);
+            return mean(tree, child, seat);
         }
         return value / weight;
     }
@@ -897,16 +1127,46 @@ struct SearchPool::Impl {
         return edge.child == kNone ? 0 : tree.nodes[edge.child].visits;
     }
 
-    std::uint32_t select_edge(const Tree& tree, std::uint32_t node_index) const {
+    /**
+     * The edge PUCT descends, after the forced playouts at a root: with
+     * `forced` > 0 (SearchConfig::forced_playouts, passed for the root only)
+     * the visited edge furthest below sqrt(forced * prior * total) visits,
+     * when one is below (KataGo: an edge without a visit is PUCT's to open).
+     * Visits include the leaves awaiting evaluation.
+     */
+    std::uint32_t select_edge(const Tree& tree, std::uint32_t node_index, double forced = 0.0) const {
         const Node& node = tree.nodes[node_index];
         const int seat = node.to_play;
         std::uint64_t total = 0;
         for (std::uint32_t e = node.first_edge; e < node.first_edge + node.num_edges; ++e) {
             total += edge_visits(tree, tree.edges[e]);
         }
+        if (forced > 0.0) {
+            std::uint32_t short_edge = kNone;
+            double shortfall = 0.0;
+            for (std::uint32_t e = node.first_edge; e < node.first_edge + node.num_edges; ++e) {
+                const TreeEdge& edge = tree.edges[e];
+                const std::uint32_t visits = edge_visits(tree, edge);
+                // With collision retries, not one whose own evaluation is awaited either:
+                // a descent to it would only collide.
+                if (visits == 0 || (config.collision_retries > 0 && tree.nodes[edge.child].pending)) {
+                    continue;
+                }
+                const double missing =
+                    std::sqrt(forced * edge.prior * static_cast<double>(total)) - static_cast<double>(visits);
+                if (missing > shortfall) {
+                    shortfall = missing;
+                    short_edge = e;
+                }
+            }
+            if (short_edge != kNone) {
+                return short_edge;
+            }
+        }
         double fpu = config.fpu_value;
         if (fpu < 0.0 || fpu > 1.0) {
-            fpu = (node.visits > 0 ? mean(node, seat) : 1.0 / tree.players) - config.fpu_reduction;
+            fpu = (valued(tree, node_index) > 0 ? mean(tree, node_index, seat) : 1.0 / tree.players) -
+                  config.fpu_reduction;
         }
         const double exploration = config.c_puct * std::sqrt(static_cast<double>(total) + 1.0);
         std::uint32_t best = node.first_edge;
@@ -1001,7 +1261,7 @@ struct SearchPool::Impl {
             }
             edge = node == 0 && root_edge.has_value()
                 ? current.first_edge + static_cast<std::uint32_t>(*root_edge)
-                : select_edge(tree, node);
+                : select_edge(tree, node, node == 0 ? search.forced_playouts : 0.0);
             const std::uint32_t child = tree.edges[edge].child;
             node = child != kNone ? child : create_child(tree, node, edge);
         }
@@ -1161,49 +1421,91 @@ struct SearchPool::Impl {
             return;
         }
         search.clean_priors.clear();
-        if (config.root == RootSelection::puct && search.dirichlet_alpha > 0.0 &&
-            config.dirichlet_fraction > 0.0) {
-            std::vector<double> noise(count);
+        // The priors a PUCT root selects by: the network's at the root
+        // temperature, then the Dirichlet noise mixed in. The edges here are
+        // the network's (a re-rooted root's too: the root before it had the
+        // changed ones), so neither carries over from an earlier search.
+        const bool noisy = search.root == RootSelection::puct && search.dirichlet_alpha > 0.0 &&
+            config.dirichlet_fraction > 0.0;
+        const bool tempered = search.root == RootSelection::puct && search.root_policy_temperature != 1.0;
+        if (noisy || tempered) {
+            std::vector<double> noise(noisy ? count : 0);
             for (double& value : noise) {
                 value = random::gamma(search.rng, search.dirichlet_alpha);
             }
             double total = std::accumulate(noise.begin(), noise.end(), 0.0);
-            if (total <= kTiny) {
+            if (noisy && total <= kTiny) {
                 std::fill(noise.begin(), noise.end(), 1.0);
                 total = static_cast<double>(count);
             }
+            std::vector<double> priors(count);
             for (Tree& tree : search.worlds) {
                 const Node& world_root = tree.nodes.front();
                 std::vector<float>& clean = search.clean_priors.emplace_back(count);
                 for (std::size_t i = 0; i < count; ++i) {
-                    TreeEdge& edge = tree.edges[world_root.first_edge + i];
-                    clean[i] = edge.prior;
-                    edge.prior = static_cast<float>(
-                        (1.0 - config.dirichlet_fraction) * edge.prior +
-                        config.dirichlet_fraction * noise[i] / total);
+                    clean[i] = tree.edges[world_root.first_edge + i].prior;
+                    priors[i] = clean[i];
+                }
+                // Powers of the priors relative to the largest: a low
+                // temperature sharpens them without underflowing to nothing.
+                const double top = *std::max_element(priors.begin(), priors.end());
+                if (tempered && top > 0.0) {
+                    double sum = 0.0;
+                    for (double& prior : priors) {
+                        prior = std::pow(prior / top, 1.0 / search.root_policy_temperature);
+                        sum += prior;
+                    }
+                    for (double& prior : priors) {
+                        prior /= sum;
+                    }
+                }
+                for (std::size_t i = 0; i < count; ++i) {
+                    tree.edges[world_root.first_edge + i].prior = static_cast<float>(
+                        noisy
+                            ? (1.0 - config.dirichlet_fraction) * priors[i] +
+                                  config.dirichlet_fraction * noise[i] / total
+                            : priors[i]);
                 }
             }
         }
-        if (config.root != RootSelection::gumbel) {
+        if (search.root != RootSelection::gumbel) {
             search.gumbel.reset();
             return;
         }
         GumbelRoot gumbel;
         gumbel.logits.assign(count, 0.0);
-        for (const Tree& tree : search.worlds) {
+        // The worlds' log-priors, averaged: evenly over sampled worlds, by
+        // their probabilities over likely ones.
+        for (std::size_t w = 0; w < search.worlds.size(); ++w) {
+            const Tree& tree = search.worlds[w];
             const Node& world_root = tree.nodes.front();
             for (std::size_t i = 0; i < count; ++i) {
                 const double prior = tree.edges[world_root.first_edge + i].prior;
-                gumbel.logits[i] += std::max(prior > 0.0 ? std::log(prior) : kMinLogPrior, kMinLogPrior) /
-                                    static_cast<double>(search.worlds.size());
+                const double log_prior = std::max(prior > 0.0 ? std::log(prior) : kMinLogPrior, kMinLogPrior);
+                gumbel.logits[i] += search.weights.empty()
+                    ? log_prior / static_cast<double>(search.worlds.size())
+                    : log_prior * search.weights[w];
             }
         }
         for (std::size_t i = 0; i < count; ++i) {
             gumbel.noise.push_back(config.gumbel_scale * random::gumbel(search.rng));
         }
         gumbel.own_visits.assign(count, 0);
+        gumbel.dealt.assign(search.weights.empty() ? 0 : count * search.worlds.size(), 0);
         if (root_value.has_value()) {
             gumbel.root_value = *root_value;
+        } else if (!search.weights.empty()) {
+            // A re-rooted root: each likely world's own mean, by the weights.
+            double weight = 0.0;
+            double value = 0.0;
+            for (std::size_t w = 0; w < search.worlds.size(); ++w) {
+                const Node& world_root = search.worlds[w].nodes.front();
+                if (world_root.visits > 0) {
+                    weight += search.weights[w];
+                    value += search.weights[w] * mean(world_root, search.root_player);
+                }
+            }
+            gumbel.root_value = weight > 0 ? value / weight : 0.0;
         } else {
             double visits = 0.0;
             double value = 0.0;
@@ -1264,10 +1566,28 @@ struct SearchPool::Impl {
             }
             return;
         }
+        const bool likely = !search.weights.empty();
+        // Descents that ran into a leaf awaiting evaluation
+        // (SearchConfig::collision_retries): each leaves a visit on every node
+        // it passed, which turns the next descents elsewhere, until this
+        // round's leaves are all issued. Then the visits are taken back,
+        // whichever way the round ends: a collision is no simulation.
+        thread_local std::vector<std::pair<std::uint32_t, std::uint32_t>> collided;
+        collided.clear();
+        struct TakeBack {
+            const Impl& impl;
+            Search& search;
+            ~TakeBack() {
+                for (const auto& [world, n] : collided) {
+                    Tree& tree = search.worlds[world];
+                    --tree.nodes[n].visits;
+                    impl.fly(tree, std::span<const std::uint32_t>(&n, 1), false);
+                }
+                collided.clear();
+            }
+        } take_back{*this, search};
+        int collisions = 0;
         while (issued < quota && search.started < search.budget) {
-            const std::uint32_t world =
-                search.schedule[static_cast<std::size_t>(search.started) % search.schedule.size()];
-            Tree& tree = search.worlds[world];
             std::optional<std::size_t> root_edge;
             if (search.gumbel.has_value()) {
                 root_edge = next_root_edge(search);
@@ -1275,6 +1595,18 @@ struct SearchPool::Impl {
                     break;
                 }
             }
+            // Sampled worlds take turns. Likely worlds take their share: of
+            // all simulations, or at a Gumbel root of each root edge's own,
+            // so every action is searched in the same worlds as the others.
+            const std::span<std::uint32_t> dealt = !likely ? std::span<std::uint32_t>{}
+                : root_edge.has_value()
+                    ? std::span<std::uint32_t>(search.gumbel->dealt)
+                          .subspan(*root_edge * search.worlds.size(), search.worlds.size())
+                    : std::span<std::uint32_t>(search.dealt);
+            const std::uint32_t world = likely
+                ? next_world(search.weights, dealt)
+                : search.schedule[static_cast<std::size_t>(search.started) % search.schedule.size()];
+            Tree& tree = search.worlds[world];
             const auto unpop = [&] {
                 if (root_edge.has_value()) {
                     search.gumbel->queue.push_back(*root_edge);
@@ -1290,15 +1622,29 @@ struct SearchPool::Impl {
             }
             if (descent.stop == Stop::collision) {
                 unpop();
-                break;
+                ++search.collisions;
+                if (collisions++ >= config.collision_retries) {
+                    break;
+                }
+                for (const std::uint32_t n : path) {
+                    ++tree.nodes[n].visits;
+                    collided.emplace_back(world, n);
+                }
+                fly(tree, path, true);
+                continue;
             }
+            collisions = 0;
             ++search.started;
+            if (likely) {
+                ++dealt[world];
+            }
             Node& node = tree.nodes[descent.node];
             if (descent.stop == Stop::leaf) {
                 node.pending = true;
                 for (const std::uint32_t n : path) {
                     ++tree.nodes[n].visits;
                 }
+                fly(tree, path, true);
                 search.issued.push_back(
                     {world, descent.node, false,
                      root_edge.has_value() ? static_cast<std::uint32_t>(*root_edge) : kNone, path});
@@ -1312,7 +1658,7 @@ struct SearchPool::Impl {
             } else {
                 for (int seat = 0; seat < search.players; ++seat) {
                     values[static_cast<std::size_t>(seat)] =
-                        node.visits > 0 ? mean(node, seat) : 1.0 / search.players;
+                        valued(tree, descent.node) > 0 ? mean(tree, descent.node, seat) : 1.0 / search.players;
                 }
             }
             backup(tree, path, values, true);
@@ -1323,7 +1669,7 @@ struct SearchPool::Impl {
     }
 
     /** Undo the issue of a leaf that will not be evaluated. */
-    static void withdraw(Search& search, const Leaf& leaf) {
+    void withdraw(Search& search, const Leaf& leaf) const {
         Tree& tree = search.worlds[leaf.world];
         tree.nodes[leaf.node].pending = false;
         --search.pending;
@@ -1333,10 +1679,16 @@ struct SearchPool::Impl {
         for (const std::uint32_t n : leaf.path) {
             --tree.nodes[n].visits;
         }
+        fly(tree, leaf.path, false);
         --search.started;
         if (leaf.root_edge != kNone && search.gumbel.has_value()) {
             search.gumbel->queue.push_back(leaf.root_edge);
             --search.gumbel->own_visits[leaf.root_edge];
+            if (!search.weights.empty()) {
+                --search.gumbel->dealt[leaf.root_edge * search.worlds.size() + leaf.world];
+            }
+        } else if (!search.weights.empty()) {
+            --search.dealt[leaf.world];
         }
         search.done = false;
     }
@@ -1362,28 +1714,30 @@ struct SearchPool::Impl {
         --search.pending;
         if (leaf.node == 0) {
             backup(tree, leaf.path, absolute, true);
-            search.root_net_value += absolute[static_cast<std::size_t>(search.root_player)];
+            // The root's value is the worlds' mean: even over sampled
+            // worlds, by their probabilities (which sum to 1) over likely ones.
+            const bool likely = !search.weights.empty();
+            search.root_net_value += absolute[static_cast<std::size_t>(search.root_player)] *
+                                     (likely ? search.weights[leaf.world] : 1.0);
             if (++search.roots_evaluated == static_cast<int>(search.worlds.size())) {
                 search.roots_ready = true;
-                prepare_root(search, search.root_net_value / search.roots_evaluated);
+                prepare_root(
+                    search, likely ? search.root_net_value : search.root_net_value / search.roots_evaluated);
             }
         } else {
             backup(tree, leaf.path, absolute, false);
+            fly(tree, leaf.path, false);
             ++search.completed;
             record_depth(search, tree, leaf.path);
         }
         finish_if_done(search);
     }
 
-    std::size_t collect(std::span<float> observations, std::span<std::int64_t> ids) {
-        if (!batch.empty()) {
-            throw std::logic_error("apply (or cancel) the last collect before collecting again");
-        }
-        const std::size_t capacity = ids.size();
-        const std::size_t width = encoder->size();
-        if (observations.size() < capacity * width) {
-            throw std::invalid_argument("observation buffer is smaller than ids.size() rows");
-        }
+    /**
+     * Issue the next round's leaves into `batch`, at most `capacity` of
+     * them; false when every search is done (or there is no room).
+     */
+    bool issue(std::size_t capacity) {
         while (true) {
             std::vector<Search*> active;
             for (auto& [id, search] : searches) {
@@ -1392,7 +1746,7 @@ struct SearchPool::Impl {
                 }
             }
             if (active.empty() || capacity == 0) {
-                return 0;
+                return false;
             }
             // Rotate who goes first so a small batch does not starve anyone.
             std::rotate(
@@ -1437,7 +1791,7 @@ struct SearchPool::Impl {
                 search->issued.clear();
             }
             if (!batch.empty()) {
-                break;
+                return true;
             }
             for (const Search* search : active) {
                 progress += search->started;
@@ -1447,18 +1801,118 @@ struct SearchPool::Impl {
             }
             // Every issued simulation ended in a terminal position: go again.
         }
-        try {
-            workers->run(batch.size(), [&](std::size_t row) {
-                const Row& entry = batch[row];
-                const Game& game = *entry.search->worlds[entry.leaf.world].nodes[entry.leaf.node].game;
-                encoder->encode(game, game.current_player_index(), observations.subspan(row * width, width));
-                ids[row] = entry.search->id;
-            });
-        } catch (...) {
-            cancel();
-            throw;
+    }
+
+    /**
+     * With a cache: encode the round's leaves, look their rows up, and write
+     * the rows the network still has to evaluate (in the leaves' order) to
+     * `observations` and their searches to `ids`. A leaf whose row the
+     * cache holds keeps a copy of the outputs until apply, so the entry may
+     * be replaced meanwhile; one whose row an earlier leaf of the round has
+     * takes that row's. A root always gets a row of its own: callers read
+     * the roots' outputs off the rows they collected.
+     */
+    void plan(std::span<float> observations, std::span<std::int64_t> ids) {
+        const std::size_t leaves = batch.size();
+        const std::size_t width = encoder->size();
+        const std::size_t actions = codec->size();
+        const std::size_t stride = actions + static_cast<std::size_t>(config.max_players);
+        round.generation = cache->generation();
+        round.stamp = cache->stamps(leaves);
+        round.keys.resize(leaves);
+        round.source.assign(leaves, 0);
+        round.rows.clear();
+        round.held = 0;
+        round.repeats = 0;
+        if (round.encoded.size() < leaves * width) {
+            round.encoded.resize(leaves * width);
+            round.outputs.resize(leaves * stride);
         }
-        return batch.size();
+        workers->run(leaves, [&](std::size_t leaf) {
+            const Row& entry = batch[leaf];
+            const Game& game = *entry.search->worlds[entry.leaf.world].nodes[entry.leaf.node].game;
+            const std::span<float> row = std::span<float>(round.encoded).subspan(leaf * width, width);
+            encoder->encode(game, game.current_player_index(), row);
+            round.keys[leaf] = EvalCache::key(row);
+            const std::span<float> outputs = std::span<float>(round.outputs).subspan(leaf * stride, stride);
+            if (!entry.leaf.root &&
+                cache->find(
+                    round.keys[leaf], round.generation, outputs.first(actions), outputs.subspan(actions),
+                    round.stamp + leaf)) {
+                round.source[leaf] = kNone;
+            }
+        });
+        round.index.assign(std::bit_ceil(2 * leaves), kNone);
+        const std::size_t mask = round.index.size() - 1;
+        for (std::uint32_t leaf = 0; leaf < leaves; ++leaf) {
+            if (round.source[leaf] == kNone) {
+                ++round.held;
+                continue;
+            }
+            if (!batch[leaf].leaf.root) {
+                std::size_t at = round.keys[leaf].lo & mask;
+                while (round.index[at] != kNone && round.keys[round.index[at]] != round.keys[leaf]) {
+                    at = (at + 1) & mask;
+                }
+                if (round.index[at] != kNone) {
+                    round.source[leaf] = round.source[round.index[at]];
+                    ++round.repeats;
+                    continue;
+                }
+                round.index[at] = leaf;
+            }
+            round.source[leaf] = static_cast<std::uint32_t>(round.rows.size());
+            round.rows.push_back(leaf);
+        }
+        workers->run(round.rows.size(), [&](std::size_t row) {
+            const std::size_t leaf = round.rows[row];
+            std::memcpy(
+                observations.data() + row * width, round.encoded.data() + leaf * width, width * sizeof(float));
+            ids[row] = batch[leaf].search->id;
+        });
+    }
+
+    /** Rows of the last collect the caller owes outputs for. */
+    std::size_t pending_rows() const noexcept {
+        return batch.empty() || cache == nullptr ? batch.size() : round.rows.size();
+    }
+
+    std::size_t collect(std::span<float> observations, std::span<std::int64_t> ids) {
+        if (!batch.empty()) {
+            throw std::logic_error("apply (or cancel) the last collect before collecting again");
+        }
+        const std::size_t capacity = ids.size();
+        const std::size_t width = encoder->size();
+        if (observations.size() < capacity * width) {
+            throw std::invalid_argument("observation buffer is smaller than ids.size() rows");
+        }
+        free_removed();
+        while (issue(capacity)) {
+            try {
+                if (cache == nullptr) {
+                    workers->run(batch.size(), [&](std::size_t row) {
+                        const Row& entry = batch[row];
+                        const Game& game = *entry.search->worlds[entry.leaf.world].nodes[entry.leaf.node].game;
+                        encoder->encode(
+                            game, game.current_player_index(), observations.subspan(row * width, width));
+                        ids[row] = entry.search->id;
+                    });
+                    return batch.size();
+                }
+                plan(observations, ids);
+                if (!round.rows.empty()) {
+                    return round.rows.size();
+                }
+                // Every leaf of the round has its outputs already, so the
+                // round is applied here, as the caller would with the
+                // network's, and the next one issued: 0 rows still means done.
+                apply({}, {});
+            } catch (...) {
+                cancel();
+                throw;
+            }
+        }
+        return 0;
     }
 
     /** Withdraw every pending row, latest first (restoring Gumbel's queue order). */
@@ -1470,29 +1924,54 @@ struct SearchPool::Impl {
     }
 
     void apply(std::span<const float> logits, std::span<const float> values) {
-        const std::size_t rows = batch.size();
+        const std::size_t leaves = batch.size();
         const std::size_t width = codec->size();
         const auto players = static_cast<std::size_t>(config.max_players);
+        const bool planned = cache != nullptr && !batch.empty();
+        const std::size_t rows = planned ? round.rows.size() : leaves;
         if (logits.size() != rows * width || values.size() != rows * players) {
             throw std::invalid_argument(
                 "apply needs action_size() logits and max_players() values per collected row");
         }
+        if (planned && round.held > 0 && cache->generation() != round.generation) {
+            throw std::logic_error(
+                "the evaluation cache was cleared while a round held outputs from it: cancel the round");
+        }
+        // A leaf's outputs: its row's, the row's it repeats, or the cache's.
+        struct Outputs {
+            std::span<const float> logits;
+            std::span<const float> values;
+        };
+        const auto outputs_of = [&](std::size_t leaf) -> Outputs {
+            const std::size_t row = planned ? round.source[leaf] : leaf;
+            if (row == kNone) {
+                const std::span<const float> held =
+                    std::span<const float>(round.outputs).subspan(leaf * (width + players), width + players);
+                return {held.first(width), held.subspan(width)};
+            }
+            return {logits.subspan(row * width, width), values.subspan(row * players, players)};
+        };
         // Reject bad rows before anything changes, so the caller can retry.
-        for (std::size_t row = 0; row < rows; ++row) {
-            const auto seats = static_cast<std::size_t>(batch[row].search->players);
+        for (std::size_t leaf = 0; leaf < leaves; ++leaf) {
+            const auto seats = static_cast<std::size_t>(batch[leaf].search->players);
+            const std::span<const float> own = outputs_of(leaf).values;
             for (std::size_t slot = 0; slot < seats; ++slot) {
-                if (!std::isfinite(values[row * players + slot])) {
+                if (!std::isfinite(own[slot])) {
+                    if (planned && round.source[leaf] == kNone) {
+                        throw std::invalid_argument("leaf values must be finite (a row from the cache)");
+                    }
+                    const std::size_t row = planned ? round.source[leaf] : leaf;
                     throw std::invalid_argument("leaf values must be finite (row " + std::to_string(row) + ")");
                 }
             }
         }
-        // Rows of one search are contiguous; each search is one task.
+        // Leaves of one search are contiguous; each search is one task.
         std::vector<std::pair<std::size_t, std::size_t>> ranges;
-        for (std::size_t row = 0; row < rows; ++row) {
-            if (row == 0 || batch[row].search != batch[row - 1].search) {
-                ranges.emplace_back(row, row);
+        for (std::size_t leaf = 0; leaf < leaves; ++leaf) {
+            if (leaf == 0 || batch[leaf].search != batch[leaf - 1].search) {
+                ranges.emplace_back(leaf, leaf);
             }
-            ranges.back().second = row + 1;
+            ranges.back().second = leaf + 1;
         }
         std::vector<Row> rows_in_flight;
         rows_in_flight.swap(batch);
@@ -1500,28 +1979,36 @@ struct SearchPool::Impl {
         for (std::size_t task = 0; task < ranges.size(); ++task) {
             lanes[task] = rows_in_flight[ranges[task].first].search->lane;
         }
-        std::vector<std::uint8_t> applied(rows, 0);
+        std::vector<std::uint8_t> applied(leaves, 0);
+        const std::uint64_t stamp = planned ? cache->stamps(leaves) : 0;
         try {
             workers->run(
                 ranges.size(),
                 [&](std::size_t task) {
-                    for (std::size_t row = ranges[task].first; row < ranges[task].second; ++row) {
-                        const Row& entry = rows_in_flight[row];
-                        evaluate(
-                            *entry.search, entry.leaf, logits.subspan(row * width, width),
-                            values.subspan(row * players, players));
-                        applied[row] = 1;
+                    for (std::size_t leaf = ranges[task].first; leaf < ranges[task].second; ++leaf) {
+                        const Row& entry = rows_in_flight[leaf];
+                        const Outputs outputs = outputs_of(leaf);
+                        evaluate(*entry.search, entry.leaf, outputs.logits, outputs.values);
+                        applied[leaf] = 1;
+                        // The network's outputs for a row go to the cache once, from the leaf it was written for.
+                        if (planned && round.source[leaf] != kNone && round.rows[round.source[leaf]] == leaf) {
+                            cache->store(
+                                round.keys[leaf], round.generation, outputs.logits, outputs.values, stamp + leaf);
+                        }
                     }
                 },
                 &lanes);
         } catch (...) {
-            // Rows that were not applied go back to their searches unevaluated.
-            for (std::size_t row = rows; row-- > 0;) {
-                if (applied[row] == 0) {
-                    withdraw(*rows_in_flight[row].search, rows_in_flight[row].leaf);
+            // Leaves that were not applied go back to their searches unevaluated.
+            for (std::size_t leaf = leaves; leaf-- > 0;) {
+                if (applied[leaf] == 0) {
+                    withdraw(*rows_in_flight[leaf].search, rows_in_flight[leaf].leaf);
                 }
             }
             throw;
+        }
+        if (planned) {
+            cache->count(leaves, round.held, round.repeats);
         }
     }
 
@@ -1630,7 +2117,8 @@ struct SearchPool::Impl {
      */
     bool advance(Search& search, std::size_t action, const SearchOptions* options = nullptr) {
         if (options != nullptr) {
-            if (config.root != RootSelection::puct) {
+            // The root it re-roots to: the search before may have had either.
+            if (options->root.value_or(config.root) != RootSelection::puct) {
                 throw std::invalid_argument(
                     "reroot counts the root's visits towards a PUCT search's budget; Sequential "
                     "Halving plans its visits from an empty root (use advance)");
@@ -1697,9 +2185,15 @@ struct SearchPool::Impl {
                 }
             }
         }
+        // What is cut away: the old trees, and in them every node extract leaves.
+        std::vector<Tree> cut;
+        cut.reserve(search.worlds.size());
+        std::size_t cut_nodes = 0;
         for (std::size_t w = 0; w < search.worlds.size(); ++w) {
             (void)game_of(search.worlds[w], children[w]);
-            search.worlds[w] = extract(search.worlds[w], children[w]);
+            Tree kept = extract(search.worlds[w], children[w]);
+            cut_nodes += search.worlds[w].nodes.size() - kept.nodes.size();
+            cut.push_back(std::exchange(search.worlds[w], std::move(kept)));
         }
         search.root_player = search.worlds.front().nodes.front().to_play;
         search.root_mask.clear();
@@ -1707,13 +2201,23 @@ struct SearchPool::Impl {
         search.completed = 0;
         search.done = false;
         search.budget = search.cap;
+        // Likely worlds share a fresh budget from its first simulation on.
+        std::fill(search.dealt.begin(), search.dealt.end(), 0U);
         if (options != nullptr) {
             configure(search, *options);
             std::uint64_t carried = 0;
-            for (const Tree& tree : search.worlds) {
+            for (std::size_t w = 0; w < search.worlds.size(); ++w) {
+                const Tree& tree = search.worlds[w];
                 const Node& root = tree.nodes.front();
+                std::uint64_t own = 0;
                 for (std::uint32_t e = root.first_edge; e < root.first_edge + root.num_edges; ++e) {
-                    carried += edge_visits(tree, tree.edges[e]);
+                    own += edge_visits(tree, tree.edges[e]);
+                }
+                carried += own;
+                if (!search.dealt.empty()) {
+                    // Under a cap the carried visits count: the worlds
+                    // behind their share are topped up first.
+                    search.dealt[w] = static_cast<std::uint32_t>(own);
                 }
             }
             search.budget = static_cast<int>(
@@ -1729,11 +2233,15 @@ struct SearchPool::Impl {
         search.roll_depth_sum = 0;
         search.ply_depth_sum = 0;
         search.choice_depth_sum = 0;
+        search.collisions = 0;
         prepare_root(search, std::nullopt);
         if (options != nullptr) {
             // A root that already has its visits runs no simulation.
             finish_if_done(search);
         }
+        // Last, with the search whole: the pool's threads free what was cut
+        // away (free_removed), or it dies here.
+        discard(cut, cut_nodes, search.lane, search.worlds.front().nodes.front().game->board().shared_map());
         return true;
     }
 
@@ -1816,7 +2324,8 @@ struct SearchPool::Impl {
         return result;
     }
 
-    std::vector<float> root_priors(const Search& search) const {
+    /** Each world's root priors: the network's, or (`searched`) the ones the root selects by. */
+    std::vector<float> root_priors(const Search& search, bool searched = false) const {
         const std::size_t actions = codec->size();
         std::vector<float> result(search.worlds.size() * actions, 0.0F);
         if (!search.roots_ready) {
@@ -1828,7 +2337,7 @@ struct SearchPool::Impl {
             for (std::uint32_t i = 0; i < root.num_edges; ++i) {
                 const TreeEdge& edge = tree.edges[root.first_edge + i];
                 result[w * actions + edge.action] =
-                    search.clean_priors.empty() ? edge.prior : search.clean_priors[w][i];
+                    searched || search.clean_priors.empty() ? edge.prior : search.clean_priors[w][i];
             }
         }
         return result;
@@ -1909,6 +2418,7 @@ struct SearchPool::Impl {
         result.roll_depth_sum = search.roll_depth_sum;
         result.ply_depth_sum = search.ply_depth_sum;
         result.choice_depth_sum = search.choice_depth_sum;
+        result.collisions = search.collisions;
         result.mean_depth = search.simulations == 0
             ? 0.0
             : static_cast<double>(search.depth_sum) / static_cast<double>(search.simulations);
@@ -1922,7 +2432,9 @@ struct SearchPool::Impl {
                 result.chance_nodes += node.kind == NodeKind::chance;
                 result.games += node.game != nullptr;
             }
-            result.tree_bytes += tree.nodes.capacity() * sizeof(Node) + tree.edges.capacity() * sizeof(TreeEdge);
+            result.tree_bytes += tree.nodes.capacity() * sizeof(Node) + tree.edges.capacity() * sizeof(TreeEdge) +
+                tree.inflight.capacity() * sizeof(std::uint32_t);
+            result.in_flight += std::accumulate(tree.inflight.begin(), tree.inflight.end(), std::uint64_t{0});
             if (!tree.table.empty()) {
                 // Hash nodes (key, index, chain link) and the bucket array.
                 result.tree_bytes +=
@@ -1959,7 +2471,7 @@ std::int64_t SearchPool::add(
 std::int64_t SearchPool::add(
     const Game& game, std::uint64_t seed, const SearchOptions& options, const HandTracker* tracker,
     bool ignore_tracker, std::optional<TrackerMode> deal) {
-    Impl::check(options);
+    impl_->check(options);
     const int players = static_cast<int>(game.colors().size());
     if (players > impl_->config.max_players) {
         throw std::invalid_argument("the game has more seats than max_players");
@@ -2017,7 +2529,30 @@ std::int64_t SearchPool::add(
                 return true;
             };
             std::vector<std::uint8_t> common = search->root_mask;
-            for (int k = 0; k < impl_->config.determinizations; ++k) {
+            const bool likely = impl_->config.world_choice == WorldChoice::likely;
+            if (likely) {
+                // The most likely deals, each with its probability among
+                // them; only the rest of a world (its deck's order, its
+                // random stream) is drawn.
+                std::vector<LikelyWorld> deals = likely_worlds(game, *tracker, deal);
+                deals.resize(std::min(deals.size(), static_cast<std::size_t>(impl_->config.determinizations)));
+                double kept = 0.0;
+                for (const LikelyWorld& hidden : deals) {
+                    kept += hidden.probability;
+                }
+                for (const LikelyWorld& hidden : deals) {
+                    Game world = game;
+                    world.redeal_hidden_cards(hidden.hands, search->rng());
+                    const auto mask = mask_of(world);
+                    for (std::size_t i = 0; i < common.size(); ++i) {
+                        common[i] &= mask[i];
+                    }
+                    search->weights.push_back(hidden.probability / kept);
+                    worlds.push_back(std::move(world));
+                }
+                search->dealt.assign(worlds.size(), 0);
+            }
+            for (int k = 0; !likely && k < impl_->config.determinizations; ++k) {
                 Game world = sample_world(game, *tracker, search->rng, deal);
                 auto mask = mask_of(world);
                 for (int attempt = 1; attempt < kWorldAttempts && !covers(mask); ++attempt) {
@@ -2038,7 +2573,9 @@ std::int64_t SearchPool::add(
                 }
             }
             if (std::none_of(common.begin(), common.end(), [](std::uint8_t legal) { return legal != 0; })) {
-                throw std::invalid_argument("no sampled world allows any of the real legal actions");
+                throw std::invalid_argument(
+                    search->weights.empty() ? "no sampled world allows any of the real legal actions"
+                                            : "no likely world allows any of the real legal actions");
             }
             search->root_mask = std::move(common);
         } else {
@@ -2067,10 +2604,23 @@ void SearchPool::apply(std::span<const float> logits, std::span<const float> val
 
 void SearchPool::cancel() { impl_->cancel(); }
 
-std::size_t SearchPool::pending() const noexcept { return impl_->batch.size(); }
+void SearchPool::set_cache(std::shared_ptr<EvalCache> cache) {
+    if (!impl_->batch.empty()) {
+        throw std::logic_error("apply (or cancel) the last collect before changing the cache");
+    }
+    if (cache != nullptr &&
+        (cache->action_size() != action_size() || cache->max_players() != max_players())) {
+        throw std::invalid_argument("the cache's outputs are not this pool's: action size or value width differs");
+    }
+    impl_->cache = std::move(cache);
+}
+
+std::shared_ptr<EvalCache> SearchPool::cache() const noexcept { return impl_->cache; }
+
+std::size_t SearchPool::pending() const noexcept { return impl_->pending_rows(); }
 
 const Game& SearchPool::pending_game(std::size_t row) const {
-    const auto& entry = impl_->batch.at(row);
+    const auto& entry = impl_->batch.at(impl_->cache == nullptr ? row : impl_->round.rows.at(row));
     return *entry.search->worlds[entry.leaf.world].nodes[entry.leaf.node].game;
 }
 
@@ -2105,6 +2655,36 @@ std::vector<float> SearchPool::root_priors(std::int64_t id) const {
     return impl_->root_priors(impl_->find(id));
 }
 
+std::vector<float> SearchPool::root_search_priors(std::int64_t id) const {
+    return impl_->root_priors(impl_->find(id), true);
+}
+
+std::vector<double> SearchPool::world_weights(std::int64_t id) const {
+    const Search& search = impl_->find(id);
+    if (!search.weights.empty()) {
+        return search.weights;
+    }
+    std::vector<double> weights(search.worlds.size(), 0.0);
+    for (const std::uint32_t world : search.schedule) {
+        weights[world] += 1.0 / static_cast<double>(search.schedule.size());
+    }
+    return weights;
+}
+
+std::vector<std::uint32_t> SearchPool::world_visits(std::int64_t id) const {
+    const Search& search = impl_->find(id);
+    const std::size_t actions = impl_->codec->size();
+    std::vector<std::uint32_t> result(search.worlds.size() * actions, 0);
+    for (std::size_t w = 0; w < search.worlds.size(); ++w) {
+        const Tree& tree = search.worlds[w];
+        const Node& root = tree.nodes.front();
+        for (std::uint32_t e = root.first_edge; e < root.first_edge + root.num_edges; ++e) {
+            result[w * actions + tree.edges[e].action] += Impl::edge_visits(tree, tree.edges[e]);
+        }
+    }
+    return result;
+}
+
 std::size_t SearchPool::select(std::int64_t id, double temperature) {
     return impl_->select(impl_->find(id), temperature);
 }
@@ -2122,8 +2702,13 @@ void SearchPool::remove(std::int64_t id) {
     if (search.pending > 0) {
         throw std::logic_error("cannot remove a search with leaves awaiting apply (apply or cancel first)");
     }
+    // The trees are what freeing a search costs: the pool's threads free
+    // them later (free_removed) unless discard leaves them to die here.
+    impl_->discard(search);
     impl_->searches.erase(id);
 }
+
+std::size_t SearchPool::unfreed_nodes() const noexcept { return impl_->removed_nodes; }
 
 SearchStats SearchPool::stats(std::int64_t id) const { return impl_->stats(impl_->find(id)); }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -21,11 +22,11 @@ public:
     [[nodiscard]] std::size_t index(const Action& action) const;
     [[nodiscard]] std::size_t index(
         const Action& action,
-        const std::vector<Color>& game_colors) const;
+        std::span<const Color> game_colors) const;
     [[nodiscard]] Action decode(
         std::size_t index,
         Color actor,
-        const std::vector<Color>& game_colors) const;
+        std::span<const Color> game_colors) const;
 
 private:
     std::vector<Action> actions_;

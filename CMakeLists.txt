@@ -23,6 +23,7 @@ add_library(cppanatron
     src/tracker.cpp
     src/flat_codec.cpp
     src/search_pool.cpp
+    src/eval_cache.cpp
 )
 add_library(cppanatron::cppanatron ALIAS cppanatron)
 
@@ -77,6 +78,12 @@ if(CPPANATRON_BUILD_TESTS)
 
     add_executable(cppanatron_search_bench tools/bench_search_pool.cpp)
     target_link_libraries(cppanatron_search_bench PRIVATE cppanatron::cppanatron)
+
+    add_executable(cppanatron_copy_bench tools/bench_game_copy.cpp)
+    target_link_libraries(cppanatron_copy_bench PRIVATE cppanatron::cppanatron)
+
+    add_executable(cppanatron_trajectory_hash tools/trajectory_hash.cpp)
+    target_link_libraries(cppanatron_trajectory_hash PRIVATE cppanatron::cppanatron)
 endif()
 
 if(CPPANATRON_BUILD_PYTHON)

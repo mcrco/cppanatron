@@ -18,6 +18,13 @@ std::size_t resource_index(Resource resource) {
     return static_cast<std::size_t>(resource);
 }
 
+SeatColors seat_colors(const std::vector<Color>& colors) {
+    if (colors.empty() || colors.size() > kColors.size()) {
+        throw std::invalid_argument("game requires one to six colors");
+    }
+    return {colors.begin(), colors.end()};
+}
+
 GameRules base_game_rules(int discard_limit, bool friendly_robber, int victory_points_to_win) {
     GameRules rules;
     rules.victory_points_to_win = victory_points_to_win;
@@ -64,7 +71,7 @@ Game::Game(
     std::shared_ptr<const CatanMap> map,
     std::uint64_t seed,
     const GameRules& rules)
-    : colors_(std::move(colors)),
+    : colors_(seat_colors(colors)),
       players_(colors_.size()),
       board_(std::move(map)),
       random_(seed),
@@ -76,16 +83,15 @@ Game::Game(
       acceptees_(colors_.size()),
       discard_counts_(colors_.size()) {
     validate_rules(rules_);
-    if (colors_.empty() || colors_.size() > kColors.size()) {
-        throw std::invalid_argument("game requires one to six colors");
-    }
+    board_.count_openhex_roads(rules_.openhex_roads);
     // A full deck and no history; drawing nothing from random_ keeps random dice as they were.
     dice_ = BalancedDice::fresh(static_cast<int>(colors_.size()));
-    auto unique_colors = colors_;
-    std::sort(unique_colors.begin(), unique_colors.end());
-    if (std::adjacent_find(unique_colors.begin(), unique_colors.end()) !=
-        unique_colors.end()) {
-        throw std::invalid_argument("player colors must be unique");
+    for (std::size_t i = 0; i < colors_.size(); ++i) {
+        for (std::size_t j = 0; j < i; ++j) {
+            if (colors_[i] == colors_[j]) {
+                throw std::invalid_argument("player colors must be unique");
+            }
+        }
     }
     for (PlayerState& player : players_) {
         player.roads_available = rules_.roads_per_player;
@@ -132,12 +138,28 @@ int Game::remaining_discards(Color color) const {
 
 std::optional<Color> Game::winning_color() const {
     std::optional<Color> winner;
+    if (rules_.win_on_turn) {
+        const auto turn = static_cast<std::size_t>(current_turn_index_);
+        if (!is_initial_build_phase_ && in_play(current_turn_index_) &&
+            players_[turn].actual_victory_points >= victory_points_to_win_) {
+            winner = colors_[turn];
+        }
+        return winner;
+    }
     for (std::size_t i = 0; i < colors_.size(); ++i) {
-        if (players_[i].actual_victory_points >= victory_points_to_win_) {
+        if (in_play(static_cast<int>(i)) &&
+            players_[i].actual_victory_points >= victory_points_to_win_) {
             winner = colors_[i];
         }
     }
     return winner;
+}
+
+int Game::points_short_of_win(int seat) const {
+    if (!in_play(seat) || (rules_.win_on_turn && seat != current_turn_index_)) {
+        return 0;
+    }
+    return players_.at(static_cast<std::size_t>(seat)).victory_points;
 }
 
 bool Game::search_equivalent(const Game& other) const noexcept {
@@ -164,7 +186,7 @@ bool Game::search_equivalent(const Game& other) const noexcept {
            free_roads_available_ == other.free_roads_available_ &&
            is_resolving_trade_ == other.is_resolving_trade_ &&
            current_trade_ == other.current_trade_ && acceptees_ == other.acceptees_ &&
-           discard_counts_ == other.discard_counts_ &&
+           discard_counts_ == other.discard_counts_ && left_ == other.left_ &&
            playable_actions_ == other.playable_actions_;
 }
 
@@ -173,7 +195,30 @@ int Game::next_roller() const noexcept {
     if (!players_[turn].has_rolled) {
         return current_turn_index_;
     }
-    return (current_turn_index_ + 1) % static_cast<int>(players_.size());
+    const int count = static_cast<int>(players_.size());
+    int next = (current_turn_index_ + 1) % count;
+    while (!in_play(next)) {
+        next = (next + 1) % count;
+    }
+    return next;
+}
+
+bool Game::has_left(Color color) const {
+    return !in_play(player_index(color));
+}
+
+std::vector<Color> Game::colors_in_play() const {
+    std::vector<Color> result;
+    for (std::size_t i = 0; i < colors_.size(); ++i) {
+        if (in_play(static_cast<int>(i))) {
+            result.push_back(colors_[i]);
+        }
+    }
+    return result;
+}
+
+bool Game::anyone_left() const noexcept {
+    return std::any_of(left_.begin(), left_.end(), [](bool left) { return left; });
 }
 
 std::array<double, 11> Game::roll_probabilities(int roller) const {
@@ -305,17 +350,14 @@ std::vector<Action> Game::generate_playable_actions() const {
                 }
                 std::vector<Color> victims;
                 for (int node : tile.nodes) {
-                    const auto building = board_.buildings().find(node);
-                    if (building == board_.buildings().end() ||
-                        building->second.color == color ||
-                        num_resource_cards(building->second.color) == 0) {
+                    const auto building = board_.building_at(node);
+                    if (!building.has_value() || building->color == color ||
+                        num_resource_cards(building->color) == 0) {
                         continue;
                     }
-                    if (std::find(
-                            victims.begin(),
-                            victims.end(),
-                            building->second.color) == victims.end()) {
-                        victims.push_back(building->second.color);
+                    if (std::find(victims.begin(), victims.end(), building->color) ==
+                        victims.end()) {
+                        victims.push_back(building->color);
                     }
                 }
                 if (victims.empty()) {
@@ -335,36 +377,17 @@ std::vector<Action> Game::generate_playable_actions() const {
             if (!friendly_robber_) {
                 return unfiltered;
             }
-            // OpenHex's friendly robber: a tile is shielded when an opponent
-            // of the mover with at most 2 public points (buildings and
-            // awards; never hidden victory point cards) has a building on
-            // it. Shielded tiles are illegal unless every candidate tile is
-            // shielded; then all are legal. Public points keep the legal
-            // set free of hidden information. A knight's robber is placed
-            // on the points before the knight's Largest Army award (OpenHex
-            // validates the knight's tile, then awards), so a seat the knight
-            // took the award from still counts its 2 points.
-            const auto public_points = [&](Color owner) {
-                const int points = player(owner).victory_points;
-                return largest_army_taken_from_ == player_index(owner) ? points + 2 : points;
-            };
+            // OpenHex's friendly robber: shielded tiles are illegal, with no
+            // fallback. (The engine opens this prompt only when a tile is
+            // open, see robber_can_move; a declared position where none is
+            // has no action here, which apply_setup refuses.)
             for (const Action& action : unfiltered) {
                 const RobberMove& move = std::get<RobberMove>(action.value);
-                const Tile& tile = board_.map().tile_at(move.coordinate);
-                const bool shielded = std::any_of(
-                    tile.nodes.begin(),
-                    tile.nodes.end(),
-                    [&](int node) {
-                        const auto building = board_.buildings().find(node);
-                        return building != board_.buildings().end() &&
-                               building->second.color != color &&
-                               public_points(building->second.color) <= 2;
-                    });
-                if (!shielded) {
+                if (!robber_tile_shielded(board_.map().tile_at(move.coordinate))) {
                     result.push_back(action);
                 }
             }
-            return result.empty() ? unfiltered : result;
+            return result;
         }
         return result;
     }
@@ -448,13 +471,13 @@ std::vector<Action> Game::generate_playable_actions() const {
     }
 
     std::array<int, 5> rates{4, 4, 4, 4, 4};
-    const auto ports = board_.player_port_resources(color);
-    if (ports.contains(std::nullopt)) {
+    const std::uint8_t ports = board_.player_ports(color);
+    if ((ports & kGenericPortBit) != 0) {
         rates.fill(3);
     }
-    for (const auto port : ports) {
-        if (port.has_value()) {
-            rates[resource_index(*port)] = 2;
+    for (std::size_t resource = 0; resource < rates.size(); ++resource) {
+        if (((ports >> resource) & 1U) != 0) {
+            rates[resource] = 2;
         }
     }
     for (std::size_t offered = 0; offered < kResources.size(); ++offered) {
@@ -686,7 +709,9 @@ void Game::apply_build_road(const Action& action) {
                 return sum + static_cast<int>(candidate.settlements.size());
             });
         const int num_players = static_cast<int>(players_.size());
-        if (num_buildings < num_players) {
+        if (anyone_left()) {
+            advance_setup_past_left();
+        } else if (num_buildings < num_players) {
             advance_turn();
             current_prompt_ = ActionPrompt::build_initial_settlement;
         } else if (num_buildings == num_players) {
@@ -777,20 +802,35 @@ void Game::yield_resources(int number) {
         }
         const std::size_t resource = resource_index(*tile.resource);
         for (int node : tile.nodes) {
-            const auto building = board_.buildings().find(node);
-            if (building == board_.buildings().end()) {
+            const auto building = board_.building_at(node);
+            if (!building.has_value()) {
+                continue;
+            }
+            if (has_left(building->color)) {
                 continue;
             }
             const int count =
-                building->second.building == Building::settlement ? 1 : 2;
-            payouts[static_cast<std::size_t>(player_index(building->second.color))][resource] +=
+                building->building == Building::settlement ? 1 : 2;
+            payouts[static_cast<std::size_t>(player_index(building->color))][resource] +=
                 count;
             totals[resource] += count;
         }
     }
+    // A short bank (OpenHex's rule): a resource the bank cannot pay in full
+    // goes to nobody when several players claim it; a sole claimant, however
+    // many buildings its claim comes from, takes what is left. Each resource
+    // is judged over every claim on it, so the bank never goes negative.
     for (std::size_t resource = 0; resource < totals.size(); ++resource) {
         if (totals[resource] > resource_bank_[resource]) {
-            continue;
+            const auto claims = std::count_if(
+                payouts.begin(), payouts.end(),
+                [resource](const std::array<int, 5>& payout) { return payout[resource] > 0; });
+            if (claims != 1) {
+                continue;
+            }
+            for (auto& payout : payouts) {
+                payout[resource] = std::min(payout[resource], resource_bank_[resource]);
+            }
         }
         for (std::size_t player_id = 0; player_id < players_.size(); ++player_id) {
             players_[player_id].resources[resource] += payouts[player_id][resource];
@@ -830,13 +870,46 @@ void Game::apply_roll(const Action& action, std::optional<Dice> replay_dice) {
             is_discarding_ = true;
         } else {
             std::fill(discard_counts_.begin(), discard_counts_.end(), 0);
-            current_prompt_ = ActionPrompt::move_robber;
-            is_moving_knight_ = true;
+            prompt_robber_move();
         }
         return;
     }
     yield_resources(number);
     current_prompt_ = ActionPrompt::play_turn;
+}
+
+bool Game::robber_tile_shielded(const Tile& tile) const {
+    return friendly_robber_ &&
+           std::any_of(tile.nodes.begin(), tile.nodes.end(), [&](int node) {
+               const auto building = board_.building_at(node);
+               return building.has_value() && player(building->color).victory_points <= 2;
+           });
+}
+
+bool Game::robber_can_move() const {
+    if (!friendly_robber_) {
+        return true;
+    }
+    for (const auto& [coordinate, tile_index] : board_.map().coordinate_to_tile()) {
+        const Tile& tile = board_.map().tiles().at(static_cast<std::size_t>(tile_index));
+        if (tile.kind == TileKind::land && coordinate != board_.robber_coordinate() &&
+            !robber_tile_shielded(tile)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Game::prompt_robber_move() {
+    if (robber_can_move()) {
+        current_prompt_ = ActionPrompt::move_robber;
+        is_moving_knight_ = true;
+    } else {
+        // Every tile but the robber's is shielded: the robber stays, nobody
+        // is robbed, and the turn's owner plays on.
+        current_prompt_ = ActionPrompt::play_turn;
+        is_moving_knight_ = false;
+    }
 }
 
 void Game::apply_discard(const Action& action) {
@@ -867,11 +940,7 @@ void Game::apply_discard(const Action& action) {
         current_player_index_ = next_discarder;
         return;
     }
-    current_player_index_ = current_turn_index_;
-    current_prompt_ = ActionPrompt::move_robber;
-    is_discarding_ = false;
-    is_moving_knight_ = true;
-    std::fill(discard_counts_.begin(), discard_counts_.end(), 0);
+    finish_discards();
 }
 
 void Game::apply_move_robber(
@@ -906,25 +975,18 @@ void Game::apply_move_robber(
     board_.move_robber(move.coordinate);
     current_prompt_ = ActionPrompt::play_turn;
     is_moving_knight_ = false;
-    largest_army_taken_from_.reset();
 }
 
 void Game::apply_play_knight(const Action& action) {
     consume_development_card(action.color, DevelopmentCard::knight);
     player(action.color).last_knight_completed_turn = completed_turns_;
-    std::optional<int> holder;
-    for (std::size_t i = 0; i < players_.size(); ++i) {
-        if (players_[i].has_army) {
-            holder = static_cast<int>(i);
-        }
-    }
+    // The award first: the friendly robber's shields, and whether the robber
+    // can move at all, read the points with this knight counted (OpenHex's
+    // _with_knight_counted). With no open tile the knight is still played:
+    // it left the hand, counts for Largest Army and uses the turn's
+    // development card, and the turn goes on (to the roll, if that is due).
     update_largest_army_award(action.color);
-    if (friendly_robber_ && holder.has_value() &&
-        !players_[static_cast<std::size_t>(*holder)].has_army) {
-        largest_army_taken_from_ = holder;  // read by the robber's shields (see there)
-    }
-    current_prompt_ = ActionPrompt::move_robber;
-    is_moving_knight_ = true;
+    prompt_robber_move();
 }
 
 void Game::apply_play_year_of_plenty(const Action& action) {
@@ -1002,7 +1064,7 @@ void Game::apply_offer_trade(const Action& action) {
     const auto it = std::find_if(
         colors_.begin(),
         colors_.end(),
-        [&](Color color) { return color != action.color; });
+        [&](Color color) { return color != action.color && !has_left(color); });
     current_player_index_ = static_cast<int>(std::distance(colors_.begin(), it));
     current_prompt_ = ActionPrompt::decide_trade;
 }
@@ -1014,7 +1076,7 @@ void Game::apply_accept_trade(const Action& action) {
     for (int i = current_player_index_ + 1;
          i < static_cast<int>(colors_.size());
          ++i) {
-        if (colors_[static_cast<std::size_t>(i)] != action.color) {
+        if (colors_[static_cast<std::size_t>(i)] != action.color && in_play(i)) {
             next = i;
             break;
         }
@@ -1032,7 +1094,7 @@ void Game::apply_reject_trade(const Action& action) {
     for (int i = current_player_index_ + 1;
          i < static_cast<int>(colors_.size());
          ++i) {
-        if (colors_[static_cast<std::size_t>(i)] != action.color) {
+        if (colors_[static_cast<std::size_t>(i)] != action.color && in_play(i)) {
             next = i;
             break;
         }
@@ -1125,6 +1187,15 @@ void Game::update_largest_army_award(Color candidate_color) {
         }
     }
     if (!previous_owner.has_value()) {
+        // Nobody holds it although the candidate has three: possible only once
+        // the holder left, and then a tie among the seats in play awards nobody.
+        for (std::size_t i = 0; i < players_.size(); ++i) {
+            if (static_cast<int>(i) != candidate_index && in_play(static_cast<int>(i)) &&
+                players_[i].played_development_cards[
+                    static_cast<std::size_t>(DevelopmentCard::knight)] >= candidate_size) {
+                return;
+            }
+        }
         candidate.has_army = true;
         candidate.victory_points += 2;
         candidate.actual_victory_points += 2;
@@ -1151,22 +1222,167 @@ void Game::update_largest_army_award(Color candidate_color) {
 }
 
 void Game::apply_end_turn(const Action& action) {
-    PlayerState& state = player(action.color);
+    end_turn_of(player_index(action.color));
+}
+
+void Game::end_turn_of(int index) {
+    PlayerState& state = players_[static_cast<std::size_t>(index)];
     state.has_played_development_card_in_turn = false;
     state.has_rolled = false;
     for (std::size_t i = 0; i < state.development_card_owned_at_start.size(); ++i) {
         state.development_card_owned_at_start[i] = state.development_cards[i] > 0;
     }
     ++completed_turns_;
+    current_player_index_ = index;
     advance_turn();
     current_prompt_ = ActionPrompt::play_turn;
 }
 
 void Game::advance_turn(int direction) {
     const int count = static_cast<int>(colors_.size());
-    current_player_index_ = (current_player_index_ + direction + count) % count;
+    do {
+        current_player_index_ = (current_player_index_ + direction + count) % count;
+    } while (!in_play(current_player_index_));
     current_turn_index_ = current_player_index_;
     ++num_turns_;
+}
+
+void Game::finish_discards() {
+    current_player_index_ = current_turn_index_;
+    is_discarding_ = false;
+    std::fill(discard_counts_.begin(), discard_counts_.end(), 0);
+    if (in_play(current_turn_index_)) {
+        prompt_robber_move();
+    } else {
+        // The seat that rolled the 7 left while the others discarded: nobody
+        // moves the robber, and its turn ends.
+        end_turn_of(current_turn_index_);
+    }
+}
+
+void Game::advance_setup_past_left() {
+    const int count = static_cast<int>(players_.size());
+    for (int slot = 0; slot < 2 * count; ++slot) {
+        const int seat = slot < count ? slot : 2 * count - 1 - slot;
+        const std::size_t pass = slot < count ? 1 : 2;
+        if (!in_play(seat) || players_[static_cast<std::size_t>(seat)].roads.size() >= pass) {
+            continue;
+        }
+        if (seat != current_turn_index_) {
+            ++num_turns_;
+        }
+        current_player_index_ = current_turn_index_ = seat;
+        current_prompt_ = ActionPrompt::build_initial_settlement;
+        return;
+    }
+    // Every seat in play has placed twice: the first of them rolls.
+    int first = 0;
+    while (!in_play(first)) {
+        ++first;
+    }
+    if (first != current_turn_index_) {
+        ++num_turns_;
+    }
+    current_player_index_ = current_turn_index_ = first;
+    is_initial_build_phase_ = false;
+    current_prompt_ = ActionPrompt::play_turn;
+    if (rules_.dice_mode == DiceMode::balanced) {
+        dice_.deck = BalancedDice::kFullDeck;
+    }
+}
+
+void Game::leave(Color color, std::optional<Coordinate> robber) {
+    const int index = player_index(color);
+    const auto seat = static_cast<std::size_t>(index);
+    if (!in_play(index)) {
+        throw std::invalid_argument("the seat already left");
+    }
+    if (winning_color().has_value()) {
+        throw std::invalid_argument("the game is over");
+    }
+    if (colors_in_play().size() <= 2) {
+        throw std::invalid_argument("only two seats are playing");
+    }
+    if (robber.has_value()) {
+        if (current_prompt_ != ActionPrompt::move_robber || current_player_index_ != index) {
+            throw std::invalid_argument("the seat is not to move the robber");
+        }
+        board_.move_robber(*robber);
+    }
+    PlayerState& state = players_[seat];
+    for (std::size_t resource = 0; resource < state.resources.size(); ++resource) {
+        resource_bank_[resource] += state.resources[resource];
+        state.resources[resource] = 0;
+    }
+    left_[seat] = true;
+    dice_.leave(index);
+
+    // The awards among the seats in play: one it held, or one nobody held.
+    board_.retire(color);
+    update_longest_road_award();
+    const bool army_held = std::any_of(
+        players_.begin(), players_.end(), [](const PlayerState& p) { return p.has_army; });
+    if (state.has_army || !army_held) {
+        if (state.has_army) {
+            state.has_army = false;
+            state.victory_points -= 2;
+            state.actual_victory_points -= 2;
+        }
+        const auto knight = static_cast<std::size_t>(DevelopmentCard::knight);
+        int most = 0;
+        int leaders = 0;
+        int leader = -1;
+        for (std::size_t i = 0; i < players_.size(); ++i) {
+            if (!in_play(static_cast<int>(i))) {
+                continue;
+            }
+            const int knights = players_[i].played_development_cards[knight];
+            if (knights > most) {
+                most = knights;
+                leaders = 1;
+                leader = static_cast<int>(i);
+            } else if (knights == most) {
+                ++leaders;
+            }
+        }
+        if (most >= 3 && leaders == 1) {
+            PlayerState& next = players_[static_cast<std::size_t>(leader)];
+            next.has_army = true;
+            next.victory_points += 2;
+            next.actual_victory_points += 2;
+        }
+    }
+
+    if (is_resolving_trade_) {
+        reset_trading_state();
+        current_player_index_ = current_turn_index_;
+        current_prompt_ = ActionPrompt::play_turn;
+    }
+    if (is_discarding_) {
+        // The discard it owed is dropped; the others' stand, and a 7 of its
+        // own turn ends with them (finish_discards).
+        discard_counts_[seat] = 0;
+        if (current_player_index_ == index) {
+            const auto next = std::find_if(
+                discard_counts_.begin(), discard_counts_.end(), [](int owed) { return owed > 0; });
+            if (next == discard_counts_.end()) {
+                finish_discards();
+            } else {
+                current_player_index_ =
+                    static_cast<int>(std::distance(discard_counts_.begin(), next));
+            }
+        }
+    } else if (current_turn_index_ == index) {
+        is_moving_knight_ = false;
+        is_road_building_ = false;
+        free_roads_available_ = 0;
+        if (is_initial_build_phase_) {
+            advance_setup_past_left();
+        } else {
+            end_turn_of(index);
+        }
+    }
+    playable_actions_ = generate_playable_actions();
 }
 
 }  // namespace cppanatron

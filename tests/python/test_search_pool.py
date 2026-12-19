@@ -1,4 +1,4 @@
-"""HandTracker, sample_world and SearchPool through the Python bindings."""
+"""HandTracker, sample_world, likely_worlds and SearchPool through the Python bindings."""
 
 from __future__ import annotations
 
@@ -584,3 +584,565 @@ def test_search_options_and_reroot():
     run_hashed(gumbel, 2)
     with pytest.raises(ValueError):
         gumbel.reroot(search, chosen)
+
+
+def tempered(priors: np.ndarray, temperature: float) -> np.ndarray:
+    """Priors at a root temperature: each to the power 1 / temperature, renormalized."""
+    powered = np.where(priors > 0, priors.astype(np.float64) ** (1.0 / temperature), 0.0)
+    return powered / powered.sum()
+
+
+def peaked(observations: np.ndarray, actions: int, players: int):
+    """:func:`hashed` with four times the logits: priors under which PUCT leaves root actions unvisited."""
+    logits, values = hashed(observations, actions, players)
+    return 4.0 * logits, values
+
+
+def short_of_forced(priors: np.ndarray, visits: np.ndarray, k: float) -> np.ndarray:
+    """What each visited root action lacks of sqrt(k * prior * N) visits, N the root's visits
+    (float64 as the engine computes it; -inf for an action without a visit, which nothing forces)."""
+    visits = visits.astype(np.int64)
+    return np.where(visits > 0, np.sqrt(k * priors.astype(np.float64) * visits.sum()) - visits, -np.inf)
+
+
+def forced_replay(pool: cpp.SearchPool, k: float, evaluate=hashed, players: int = 2, batch: int = 64) -> dict:
+    """Run ``pool`` (searches of one root world) and check its root selections against the
+    forced playouts' rule at ``k``. Root visits change only in ``collect`` and count a leaf from
+    the moment it is issued, so the visits before a round are the state its first selection
+    saw, and each selection the rule decides (a visited action is below its count: the one
+    furthest below is selected) gives the state the next one saw. A round is replayed until
+    its first selection the rule leaves to PUCT, whose choice the visits do not tell; with one
+    leaf per round that is every selection. Per search id: [selections the rule decided and the
+    search made, rounds in which the rule decided one the search did not make]."""
+    observations = np.zeros((batch, pool.observation_size), dtype=np.float32)
+    ids = np.zeros(batch, dtype=np.int64)
+    states = {search: pool.visits(search).astype(np.int64) for search in pool.ids}
+    tally = {search: [0, 0] for search in states}
+    while n := pool.collect(observations, ids):
+        for search, state in states.items():
+            after = pool.visits(search).astype(np.int64)
+            priors = pool.root_search_priors(search)[0]
+            left = after - state
+            assert (left >= 0).all()
+            while left.sum():
+                missing = short_of_forced(priors, state, k)
+                if not missing.max() > 0.0:
+                    break  # PUCT's selection
+                pick = int(np.argmax(missing))
+                if not left[pick]:
+                    tally[search][1] += 1
+                    break
+                state[pick] += 1
+                left[pick] -= 1
+                tally[search][0] += 1
+            states[search] = after
+        pool.apply(*evaluate(observations[:n], pool.action_size, players))
+    return tally
+
+
+def test_root_temperature():
+    """The root selects by its priors at the temperature; the tree keeps the
+    network's, so a re-rooted search meets them unchanged."""
+    game, _ = random_game(2, 8, 60)
+    codec = cpp.FlatActionCodec(2, cpp.MapType.BASE)
+    encoder = cpp.FlatObservationEncoder(2, observation_layout())
+    assert cpp.SearchConfig().root_policy_temperature == 1.0
+    assert "root_policy_temperature=1.0, forced_playouts=0.0" in repr(cpp.SearchConfig())
+
+    plain = cpp.SearchPool(codec, encoder, cpp.SearchConfig(simulations=120, max_players=2))
+    reference = plain.add(game, 4)
+    run_hashed(plain, 2)
+    np.testing.assert_array_equal(plain.root_search_priors(reference), plain.root_priors(reference))
+
+    pool = cpp.SearchPool(codec, encoder, cpp.SearchConfig(
+        simulations=120, max_players=2, root_policy_temperature=1.5))
+    assert pool.config.root_policy_temperature == 1.5
+    search = pool.add(game, 4)
+    assert not pool.root_search_priors(search).any()  # the root is not evaluated yet
+    run_hashed(pool, 2)
+    used = pool.root_search_priors(search)
+    assert used.dtype == np.float32 and used.shape == (1, codec.size)
+    np.testing.assert_array_equal(pool.root_priors(search), plain.root_priors(reference))
+    np.testing.assert_allclose(used[0], tempered(pool.root_priors(search)[0], 1.5), atol=1e-6)
+    assert used.max() < pool.root_priors(search).max() - 1e-3
+    assert (pool.visits(search) != plain.visits(reference)).any()
+
+    # The noise is mixed into the priors at the temperature: one seed, one noise.
+    noisy = cpp.SearchPool(codec, encoder, cpp.SearchConfig(simulations=120, max_players=2, dirichlet_alpha=0.3))
+    both = noisy.add(game, 4, root_policy_temperature=1.5)
+    alone = noisy.add(game, 4)
+    run_hashed(noisy, 2)
+    network = noisy.root_priors(alone)[0]
+    np.testing.assert_array_equal(noisy.root_priors(both)[0], network)
+    noise = noisy.root_search_priors(alone)[0] - 0.75 * network
+    assert noise.max() > 1e-2
+    np.testing.assert_allclose(noisy.root_search_priors(both)[0] - 0.75 * tempered(network, 1.5), noise, atol=1e-6)
+
+    # Re-rooted, the temperature meets the network's priors again (it never compounds).
+    visits = pool.visits(search)
+    chosen = None
+    for index in np.argsort(-visits.astype(np.int64), kind="stable"):
+        kind = codec.decode(game, int(index)).action_type
+        if visits[index] and kind not in (
+                cpp.ActionType.ROLL, cpp.ActionType.BUY_DEVELOPMENT_CARD, cpp.ActionType.MOVE_ROBBER,
+                cpp.ActionType.END_TURN):
+            chosen = int(index)
+            break
+    if chosen is None:
+        pytest.skip("no building action was visited")
+    assert pool.reroot(search, chosen, simulations=200)
+    after = game.copy()
+    after.execute(codec.decode(game, chosen))
+    legal = codec.mask(after).astype(bool)
+    logits, _ = hashed(encoder.encode(after, after.current_player_index)[None], codec.size, 2)
+    clean = np.where(legal, np.exp(logits[0].astype(np.float64)), 0.0)
+    clean /= clean.sum()
+    for searched in (False, True):
+        if searched:
+            run_hashed(pool, 2)
+        np.testing.assert_allclose(pool.root_priors(search)[0], clean, atol=1e-6)
+        np.testing.assert_allclose(pool.root_search_priors(search)[0], tempered(clean, 1.5), atol=1e-6)
+    assert pool.visits(search).sum() == 200
+
+
+@pytest.mark.parametrize("max_pending", [1, 4, 16])
+@pytest.mark.parametrize("shaped", [False, True])
+def test_forced_playouts(max_pending, shaped):
+    """With k = 2 the root selects, whenever a visited action is below sqrt(2 * prior * N)
+    visits, the visited action furthest below (:func:`forced_replay`: every selection seen,
+    all of them with one leaf per round); an action without a visit is never forced, so
+    actions stay unvisited as under PUCT alone, which selects otherwise."""
+    game, _ = random_game(2, 8, 60)
+    codec = cpp.FlatActionCodec(2, cpp.MapType.BASE)
+    encoder = cpp.FlatObservationEncoder(2, observation_layout())
+    assert cpp.SearchConfig().forced_playouts == 0.0
+    settings = dict(simulations=300, max_pending=max_pending, max_players=2)
+    if shaped:
+        settings.update(dirichlet_alpha=0.3, root_policy_temperature=1.25)
+    pool = cpp.SearchPool(codec, encoder, cpp.SearchConfig(**settings))
+    plain = pool.add(game, 4)
+    forced = pool.add(game, 4, forced_playouts=2.0)
+    tally = forced_replay(pool, 2.0, peaked)
+    np.testing.assert_array_equal(pool.root_search_priors(forced), pool.root_search_priors(plain))
+    priors = pool.root_search_priors(forced)[0]
+    assert pool.visits(forced).sum() == 300 and pool.stats(forced).simulations == 300
+    assert tally[forced][0] > 0 and tally[forced][1] == 0  # the rule's selections, each one made
+    assert tally[plain][1] > 0  # PUCT alone makes others
+    # KataGo's rule: an action is forced once it has a visit, so some are never opened.
+    assert ((priors > 0) & (pool.visits(forced) == 0)).any()
+    # Here the visited actions end at their counts, which PUCT alone leaves them short of.
+    lacking = [np.ceil(short_of_forced(priors, pool.visits(search), 2.0)).clip(min=0.0).sum()
+               for search in (forced, plain)]
+    assert lacking[0] < lacking[1]
+
+    # Short searches, where the counts rise faster than one visit pays: the rule decides the same way.
+    made = 0
+    for budget in range(1, 61):
+        brief = cpp.SearchPool(codec, encoder, cpp.SearchConfig(**settings))
+        search = brief.add(game, budget, simulations=budget, forced_playouts=2.0)
+        decided, missed = forced_replay(brief, 2.0, peaked)[search]
+        assert brief.visits(search).sum() == budget and missed == 0
+        made += decided
+    assert made > 20
+
+
+def test_root_options_per_search_and_refusals():
+    """add's and reroot's root temperature and forced playouts beat the pool's
+    config; values no root can run with, and either at a Gumbel root, raise."""
+    game, trackers = random_game(2, 8, 60)
+    codec = cpp.FlatActionCodec(2, cpp.MapType.BASE)
+    encoder = cpp.FlatObservationEncoder(2, observation_layout())
+    base = dict(simulations=120, max_pending=4, max_players=2, dirichlet_alpha=0.3)
+
+    def result(pool, search):
+        return np.concatenate([pool.visits(search), pool.q(search), pool.root_search_priors(search)[0]])
+
+    def alone(**settings):
+        pool = cpp.SearchPool(codec, encoder, cpp.SearchConfig(**base, **settings))
+        search = pool.add(game, 4)
+        run_hashed(pool, 2)
+        return result(pool, search)
+
+    plain, shaped = alone(), alone(root_policy_temperature=1.5, forced_playouts=2.0)
+    for other in (alone(root_policy_temperature=1.5), alone(forced_playouts=2.0)):
+        assert not np.array_equal(other, plain, equal_nan=True)
+        assert not np.array_equal(other, shaped, equal_nan=True)
+    on = dict(root_policy_temperature=1.5, forced_playouts=2.0)
+    off = dict(root_policy_temperature=1.0, forced_playouts=0.0)
+    for config, options, expected in ((on, off, plain), ({}, on, shaped)):
+        pool = cpp.SearchPool(codec, encoder, cpp.SearchConfig(**base, **config))
+        own = pool.add(game, 4, **options)
+        pools = pool.add(game, 4)
+        run_hashed(pool, 2)
+        np.testing.assert_array_equal(result(pool, own), expected)
+        np.testing.assert_array_equal(result(pool, pools), shaped if config else plain)
+
+    pool = cpp.SearchPool(codec, encoder, cpp.SearchConfig(**base))
+    search = pool.add(game, 4)
+    run_hashed(pool, 2)
+    before = result(pool, search)
+    chosen = int(pool.visits(search).argmax())
+    nan, inf = float("nan"), float("inf")
+    for bad in (dict(root_policy_temperature=0.0), dict(root_policy_temperature=-1.0),
+                dict(root_policy_temperature=nan), dict(root_policy_temperature=inf),
+                dict(forced_playouts=-0.5), dict(forced_playouts=nan), dict(forced_playouts=inf)):
+        with pytest.raises(ValueError):
+            cpp.SearchPool(codec, encoder, cpp.SearchConfig(**base, **bad))
+        with pytest.raises(ValueError):
+            pool.add(game, 4, **bad)
+        with pytest.raises(ValueError):
+            pool.reroot(search, chosen, **bad)
+        np.testing.assert_array_equal(result(pool, search), before)
+    assert len(pool) == 1
+
+    gumbel = dict(simulations=32, max_players=2, root=cpp.RootSelection.GUMBEL)
+    halving = cpp.SearchPool(codec, encoder, cpp.SearchConfig(**gumbel))
+    for bad in (dict(root_policy_temperature=1.25), dict(forced_playouts=2.0)):
+        with pytest.raises(ValueError):
+            cpp.SearchPool(codec, encoder, cpp.SearchConfig(**gumbel, **bad))
+        with pytest.raises(ValueError):
+            halving.add(game, 4, **bad)
+    search = halving.add(game, 4, **off)
+    run_hashed(halving, 2)
+    np.testing.assert_array_equal(halving.root_search_priors(search), halving.root_priors(search))
+
+    # Every root world takes both: the worlds' visits still fill the budget.
+    worlds = cpp.SearchPool(codec, encoder, cpp.SearchConfig(
+        simulations=90, max_pending=3, max_players=2, determinizations=3, dirichlet_alpha=0.3, **on))
+    search = worlds.add(game, 4, trackers[game.current_player_index])
+    run_hashed(worlds, 2)
+    count = worlds.stats(search).worlds
+    assert worlds.done(search) and worlds.visits(search).sum() == 90
+    used, network = worlds.root_search_priors(search), worlds.root_priors(search)
+    assert used.shape == network.shape == (count, codec.size)
+    noise = used[0] - 0.75 * tempered(network[0], 1.5)
+    for world in range(count):
+        np.testing.assert_allclose(used[world] - 0.75 * tempered(network[world], 1.5), noise, atol=1e-6)
+
+
+def test_free_backlog():
+    """Who frees the trees that ``remove`` and ``reroot`` discard changes no result: the pool
+    counts what waits for its threads, and the next ``collect`` frees it."""
+    game, _ = random_game(2, 8, 60)
+    codec = cpp.FlatActionCodec(2, cpp.MapType.BASE)
+    encoder = cpp.FlatObservationEncoder(2, observation_layout())
+    default = cpp.SearchConfig().free_backlog
+    assert default == 65536 and f"forced_playouts=0.0, free_backlog={default})" in repr(cpp.SearchConfig())
+    with pytest.raises(ValueError, match="free_backlog"):
+        cpp.SearchPool(codec, encoder, cpp.SearchConfig(max_players=2, free_backlog=-1))
+
+    def played(free_backlog: int, threads: int):
+        config = cpp.SearchConfig(simulations=80, max_players=2, threads=threads, free_backlog=free_backlog)
+        pool = cpp.SearchPool(codec, encoder, config)
+        assert pool.config.free_backlog == free_backlog and pool.unfreed_nodes == 0
+        waits = free_backlog > 0 and threads > 1
+        ids = [pool.add(game, seed) for seed in range(6)]
+        results, most, seed = [], 0, 6
+        for _ in range(3):
+            run_hashed(pool, 2)
+            assert pool.unfreed_nodes == 0  # the collect freed what waited
+            for i, search in enumerate(ids):
+                visits = pool.visits(search)
+                before, waiting = pool.stats(search).nodes, pool.unfreed_nodes
+                results.append((search, visits.tobytes(), pool.q(search).tobytes(), pool.value(search).tobytes(),
+                                pool.policy_target(search).tobytes(), pool.select(search), before))
+                order = [int(a) for a in np.argsort(-visits.astype(np.int64), kind="stable") if visits[a] > 0]
+                if any(pool.reroot(search, action, simulations=80) for action in order):
+                    cut = before - pool.stats(search).nodes  # what the new root left behind
+                else:  # only chance actions were visited
+                    pool.remove(search)
+                    cut = before
+                    ids[i] = pool.add(game, seed)
+                    seed += 1
+                assert cut > 0 and pool.unfreed_nodes == waiting + (cut if waits else 0)
+            most = max(most, pool.unfreed_nodes)
+        return results, most
+
+    inside, none = played(0, 2)
+    threaded, most = played(default, 2)
+    single, alone = played(default, 1)
+    assert none == 0 and alone == 0 and 0 < most <= default
+    assert threaded == inside and single == inside
+
+
+def hidden_cards_game(hidden: int, seed: int = 1):
+    """A two-player game where the seat to move has a choice and the other holds at least ``hidden``
+    unplayed development cards, with a tracker per seat."""
+    for start in range(seed, seed + 40):
+        game = cpp.Game(2, seed=start)
+        trackers = [cpp.HandTracker(game, seat) for seat in range(2)]
+        rng = random.Random(start)
+        for step in range(1200):
+            action = rng.choice(game.playable_actions)
+            before = game.copy()
+            game.execute(action)
+            for tracker in trackers:
+                tracker.observe(before, action, game)
+            if game.winning_color is not None:
+                break
+            mover = game.current_player_index
+            held = trackers[mover].development_card_count(1 - mover)
+            if step % 20 == 0 and held >= hidden and len(game.playable_actions) >= 2:
+                return game, trackers
+    raise AssertionError("no random game reached the position")
+
+
+def test_likely_worlds_bindings():
+    """``likely_worlds`` lists the deals ``sample_world`` draws, most likely first, with their
+    probabilities; too many of them, or a finished game, is a ``ValueError``."""
+    game, trackers = hidden_cards_game(3)
+    mover = game.current_player_index
+    tracker = trackers[mover]
+    deals = cpp.likely_worlds(game, tracker)
+    probabilities = [probability for _, probability in deals]
+    assert len(deals) > 8 and sum(probabilities) == pytest.approx(1.0, abs=1e-12)
+    assert probabilities == sorted(probabilities, reverse=True)
+    again = cpp.likely_worlds(game, tracker, deal=cpp.TrackerMode.POOL)
+    assert [probability for _, probability in again] == probabilities
+    listed = set()
+    for hands, _ in deals:
+        assert len(hands) == 2 and isinstance(hands[0], cpp.HiddenHand)
+        assert hands[mover].resources == game.player(mover).resources
+        assert hands[mover].development_cards == game.player(mover).development_cards
+        assert hands[1 - mover].resources == game.player(1 - mover).resources  # one seat: nothing to deal
+        assert sum(hands[1 - mover].development_cards) == tracker.development_card_count(1 - mover)
+        world = game.copy()
+        world.redeal_hidden_cards(hands, 7)
+        assert tracker.consistent_with(world)
+        listed.add((hands[1 - mover].development_cards, hands[1 - mover].development_card_owned_at_start))
+    assert len(listed) == len(deals)
+    for seed in range(200):
+        other = cpp.sample_world(game, tracker, seed=seed).player(1 - mover)
+        assert (other.development_cards, other.development_card_owned_at_start) in listed
+
+    with pytest.raises(ValueError, match="likely worlds need a position whose hidden cards have at most 8"):
+        cpp.likely_worlds(game, tracker, limit=8)
+    assert len(cpp.likely_worlds(game, tracker, limit=len(deals))) == len(deals)
+    with pytest.raises(ValueError, match="exact"):
+        cpp.likely_worlds(game, tracker, deal=cpp.TrackerMode.EXACT)
+
+
+@pytest.mark.parametrize("root", [cpp.RootSelection.PUCT, cpp.RootSelection.GUMBEL])
+def test_search_pool_likely_worlds(root):
+    """``world_choice=LIKELY`` searches the most likely deals by their probability: the weights,
+    the worlds' shares of the simulations and the pooled visits, at both roots."""
+    assert cpp.SearchConfig().world_choice == cpp.WorldChoice.SAMPLE
+    assert "determinizations=0, world_choice=WorldChoice.SAMPLE" in repr(cpp.SearchConfig())
+    game, trackers = hidden_cards_game(3)
+    tracker = trackers[game.current_player_index]
+    deals = cpp.likely_worlds(game, tracker)
+    codec = cpp.FlatActionCodec(2, cpp.MapType.BASE)
+    encoder = cpp.FlatObservationEncoder(2, observation_layout())
+    config = cpp.SearchConfig(
+        simulations=300, max_players=2, root=root, determinizations=8, world_choice=cpp.WorldChoice.LIKELY,
+        max_pending=4)
+    assert config.world_choice == cpp.WorldChoice.LIKELY and "world_choice=WorldChoice.LIKELY" in repr(config)
+    with pytest.raises(ValueError, match="likely worlds need determinizations"):
+        cpp.SearchPool(codec, encoder, cpp.SearchConfig(max_players=2, world_choice=cpp.WorldChoice.LIKELY))
+    pool = cpp.SearchPool(codec, encoder, config)
+    assert pool.config.world_choice == cpp.WorldChoice.LIKELY
+    with pytest.raises(ValueError):
+        pool.add(game, 1)  # likely worlds are the tracker's
+    first, second = pool.add(game, 1, tracker), pool.add(game, 2, tracker)
+    weights = pool.world_weights(first)
+    kept = sum(probability for _, probability in deals[:8])
+    assert weights.dtype == np.float64 and weights.shape == (8,)
+    np.testing.assert_allclose(weights, [probability / kept for _, probability in deals[:8]], rtol=1e-12)
+    np.testing.assert_array_equal(weights, pool.world_weights(second))  # whatever the seed
+    run_hashed(pool, 2)
+    legal = codec.mask(game).astype(bool)
+    for search in (first, second):
+        assert pool.done(search) and pool.stats(search).worlds == 8
+        visits, by_world = pool.visits(search), pool.world_visits(search)
+        assert by_world.dtype == np.uint32 and by_world.shape == (8, codec.size)
+        np.testing.assert_array_equal(by_world.sum(axis=0), visits)
+        assert visits.sum() == 300 and not visits[~legal].any()
+        if root == cpp.RootSelection.PUCT:  # every world within one simulation of its share
+            assert np.abs(by_world.sum(axis=1) - weights * 300).max() <= 1 + 1e-9
+        else:  # and at a Gumbel root every action is shared so
+            assert np.abs(by_world - weights[:, None] * visits[None, :]).max() <= 1 + 1e-9
+        assert legal[pool.select(search)] and pool.policy_target(search).sum() == pytest.approx(1.0)
+        assert pool.root_priors(search).shape == (8, codec.size)
+
+    # Sampled worlds report their share of the draws.
+    sampled = cpp.SearchPool(codec, encoder, cpp.SearchConfig(simulations=64, max_players=2, determinizations=8))
+    search = sampled.add(game, 1, tracker)
+    shares = sampled.world_weights(search)
+    assert shares.shape == (sampled.stats(search).worlds,) and shares.sum() == pytest.approx(1.0)
+    run_hashed(sampled, 2)
+    np.testing.assert_array_equal(sampled.world_visits(search).sum(axis=1), shares * 64)
+
+
+def test_eval_cache_table():
+    cache = cpp.EvalCache(5, 2, entries=10)
+    assert (cache.action_size, cache.max_players, cache.capacity, cache.generation) == (5, 2, 8, 1)
+    assert cache.bytes == 8 * cpp.EvalCache.entry_bytes(5, 2) and len(cache) == 0
+    rows = np.arange(12 * 7, dtype=np.float32).reshape(12, 7)
+    logits = np.arange(12 * 5, dtype=np.float32).reshape(12, 5)
+    values = np.arange(12 * 2, dtype=np.float32).reshape(12, 2)
+    assert cache.find(rows[0]) is None
+    for row in range(12):
+        cache.store(rows[row], logits[row], values[row])
+    cache.store(rows[11], logits[0], values[0])  # a row already there keeps its outputs
+    stats = cache.stats
+    assert stats.stored == 12 and stats.entries == len(cache) == 12 - stats.replaced and stats.replaced >= 4
+    found = [cache.find(row) for row in rows]
+    assert sum(pair is not None for pair in found) == len(cache)
+    for row, pair in enumerate(found):
+        if pair is not None:
+            assert pair[0].dtype == pair[1].dtype == np.float32
+            np.testing.assert_array_equal(pair[0], logits[row])
+            np.testing.assert_array_equal(pair[1], values[row])
+    assert found[11] is not None  # the latest row of a full set is not the one replaced
+    # The key is the row's bytes: -0.0 is not 0.0, a prefix is not the row.
+    zero = np.zeros(7, dtype=np.float32)
+    cache.store(zero, logits[1], values[1])
+    assert cache.find(-zero) is None and cache.find(zero[:6]) is None and cache.find(zero) is not None
+    cache.clear()
+    assert cache.generation == 2 and len(cache) == 0 and cache.stats.clears == 1
+    assert all(cache.find(row) is None for row in rows)
+    with pytest.raises(ValueError):
+        cache.store(rows[0], logits[0][:4], values[0])
+    assert "EvalCacheStats(leaves=0, hits=0" in repr(cache.stats)
+
+
+def row_network(observations: np.ndarray, pool: cpp.SearchPool, salt: float):
+    """Outputs that are a function of each row alone (and of ``salt``, the weights)."""
+    n = len(observations)
+    index = np.arange(observations.shape[1], dtype=np.float64)
+    phase = observations.astype(np.float64) @ np.stack([np.cos(index * (k + 1) + salt) for k in range(8)], axis=1)
+    logits = np.sin(phase @ np.cos(np.arange(8 * pool.action_size).reshape(8, -1) + salt)).astype(np.float32)
+    first = (0.5 + 0.4 * np.sin(phase[:, 0])).astype(np.float32)
+    values = np.repeat(((1.0 - first) / (pool.max_players - 1))[:, None], pool.max_players, axis=1)
+    values[:, 0] = first
+    assert logits.shape == (n, pool.action_size)
+    return logits, values.astype(np.float32)
+
+
+def run_rows(pool: cpp.SearchPool, salt: float, batch: int = 32, check_rows=None) -> int:
+    observations = np.zeros((batch, pool.observation_size), dtype=np.float32)
+    ids = np.zeros(batch, dtype=np.int64)
+    total = 0
+    while n := pool.collect(observations, ids):
+        assert pool.pending == n
+        if check_rows is not None:
+            check_rows(observations[:n], ids[:n])
+        pool.apply(*row_network(observations[:n], pool, salt))
+        total += n
+    return total
+
+
+@pytest.mark.parametrize("entries", [1 << 14, 8])
+def test_search_pool_with_an_eval_cache(entries):
+    """The searches of a pool with a cache are the pool's without one, on fewer rows; the rows
+    written are the pending games', a second pool is served by the first's, and a clear starts
+    over (another network's outputs are never served)."""
+    game, _ = random_game(2, 3, 120)
+    codec = cpp.FlatActionCodec(2, cpp.MapType.BASE)
+    encoder = cpp.FlatObservationEncoder(2, observation_layout())
+    config = cpp.SearchConfig(simulations=96, max_players=2, max_pending=4, threads=2)
+
+    def searches(pool, salt, cache=None):
+        ids = [pool.add(game, seed) for seed in (0, 0, 1, 2)]  # two with one seed: the same leaves
+
+        def check_rows(observations, row_ids):
+            for row in range(len(row_ids)):
+                leaf = pool.pending_game(row)
+                np.testing.assert_array_equal(observations[row], encoder.encode(leaf, leaf.current_player_index))
+                assert int(row_ids[row]) in ids
+            if cache is not None:
+                assert len({observations[row].tobytes() for row in range(len(row_ids))}) >= len(row_ids) - len(ids)
+
+        rows = run_rows(pool, salt, check_rows=check_rows)
+        out = [(pool.visits(i).tobytes(), pool.q(i).tobytes(), pool.policy_target(i).tobytes(),
+                pool.value(i).tobytes(), pool.stats(i).simulations) for i in ids]
+        for i in ids:
+            pool.remove(i)
+        return out, rows
+
+    plain = cpp.SearchPool(codec, encoder, config)
+    assert plain.cache is None
+    cache = cpp.EvalCache(codec.size, 2, entries=entries)
+    pool = cpp.SearchPool(codec, encoder, config)
+    pool.cache = cache
+    assert pool.cache is cache
+    with pytest.raises(ValueError):
+        plain.cache = cpp.EvalCache(codec.size, 3, entries=8)
+    want, rows = searches(plain, 0.5)
+    got, fewer = searches(pool, 0.5, cache)
+    stats = cache.stats
+    assert got == want and fewer < rows
+    assert stats.leaves == rows and fewer + stats.hits + stats.repeats == rows and stats.repeats > 0
+    # The same searches once more: the table answers what it kept.
+    again, least = searches(pool, 0.5, cache)
+    assert again == want and least <= fewer and (entries == 8 or least == 4)  # the roots: a root has its row
+    other = cpp.SearchPool(codec, encoder, config)
+    other.cache = cache
+    served, rows_there = searches(other, 0.5, cache)
+    assert served == want and (entries == 8 or rows_there == 4)
+    # Other weights: without a clear the table would answer for the old ones.
+    changed, _ = searches(plain, 0.9)
+    assert changed != want
+    cache.clear()
+    assert searches(pool, 0.9, cache)[0] == changed
+    if entries > 8:
+        assert searches(pool, 0.5, cache)[0] != want  # (the control: the table still holds 0.9's)
+    # The cache cannot be swapped under a collected round.
+    sid = pool.add(game, 5)
+    observations = np.zeros((8, pool.observation_size), dtype=np.float32)
+    ids = np.zeros(8, dtype=np.int64)
+    n = pool.collect(observations, ids)
+    with pytest.raises(RuntimeError):
+        pool.cache = None
+    pool.cancel()
+    pool.cache = None
+    assert pool.cache is None and run_rows(pool, 0.9) > 0 and pool.done(sid)
+
+
+def test_root_selection_per_search():
+    """add's ``root`` beats the pool's config: a Gumbel search in a PUCT pool is a Gumbel
+    pool's, beside PUCT searches that are what they were, and reroot starts a PUCT search in
+    its tree (never a Gumbel one)."""
+    game, trackers = random_game(2, 8, 60)
+    codec = cpp.FlatActionCodec(2, cpp.MapType.BASE)
+    encoder = cpp.FlatObservationEncoder(2, observation_layout())
+    base = dict(simulations=120, max_pending=4, max_players=2, gumbel_considered=8)
+    shaped = dict(dirichlet_alpha=0.3, root_policy_temperature=1.5, forced_playouts=2.0)
+    off = dict(root_policy_temperature=1.0, forced_playouts=0.0)
+
+    def result(pool, search):
+        return np.concatenate([pool.visits(search), pool.policy_target(search), [pool.select(search)]])
+
+    halving = cpp.SearchPool(codec, encoder, cpp.SearchConfig(**base, root=cpp.RootSelection.GUMBEL))
+    alone = halving.add(game, 4)
+    run_hashed(halving, 2)
+    puct = cpp.SearchPool(codec, encoder, cpp.SearchConfig(**base, **shaped))
+    plain = puct.add(game, 4)
+    run_hashed(puct, 2)
+    assert not np.array_equal(result(puct, plain), result(halving, alone))
+
+    pool = cpp.SearchPool(codec, encoder, cpp.SearchConfig(**base, **shaped))
+    own = pool.add(game, 4, root=cpp.RootSelection.GUMBEL, dirichlet_alpha=0.0, **off)
+    pools = pool.add(game, 4)
+    run_hashed(pool, 2)
+    np.testing.assert_array_equal(result(pool, own), result(halving, alone))
+    np.testing.assert_array_equal(result(pool, pools), result(puct, plain))
+    with pytest.raises(ValueError):  # the pool's root temperature and forced playouts are not a Gumbel root's
+        pool.add(game, 4, root=cpp.RootSelection.GUMBEL)
+    assert len(pool) == 2
+
+    visits = pool.visits(own)
+    rerooted = False
+    for chosen in np.argsort(-visits.astype(np.int64)):
+        if not visits[chosen]:
+            break
+        with pytest.raises(ValueError):
+            pool.reroot(own, int(chosen), simulations=64, root=cpp.RootSelection.GUMBEL, **off)
+        np.testing.assert_array_equal(pool.visits(own), visits)
+        if pool.reroot(own, int(chosen), simulations=1):  # a deterministic action: the tree is kept
+            rerooted = True
+            carried = int(pool.visits(own).sum())
+            assert pool.done(own) and carried >= 1 and pool.stats(own).simulations == 0
+            np.testing.assert_allclose(pool.policy_target(own), pool.visits(own) / carried, rtol=1e-6)
+            break
+    assert rerooted

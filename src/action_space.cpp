@@ -211,7 +211,7 @@ std::size_t FlatActionSpace::index(const Action& action) const {
 
 std::size_t FlatActionSpace::index(
     const Action& action,
-    const std::vector<Color>& game_colors) const {
+    std::span<const Color> game_colors) const {
     if (action.type != ActionType::move_robber) {
         return index(action);
     }
@@ -244,7 +244,7 @@ std::size_t FlatActionSpace::index(
 Action FlatActionSpace::decode(
     std::size_t action_index,
     Color actor,
-    const std::vector<Color>& game_colors) const {
+    std::span<const Color> game_colors) const {
     Action result = at(action_index);
     result.color = actor;
     if (result.type != ActionType::move_robber) {

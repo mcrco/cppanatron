@@ -827,7 +827,7 @@ def test_free_backlog():
     codec = cpp.FlatActionCodec(2, cpp.MapType.BASE)
     encoder = cpp.FlatObservationEncoder(2, observation_layout())
     default = cpp.SearchConfig().free_backlog
-    assert default == 65536 and f"forced_playouts=0.0, free_backlog={default})" in repr(cpp.SearchConfig())
+    assert default == 65536 and f"forced_playouts=0.0, free_backlog={default}" in repr(cpp.SearchConfig())
     with pytest.raises(ValueError, match="free_backlog"):
         cpp.SearchPool(codec, encoder, cpp.SearchConfig(max_players=2, free_backlog=-1))
 
